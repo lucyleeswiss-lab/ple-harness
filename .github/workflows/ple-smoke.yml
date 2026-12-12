@@ -6,7 +6,8 @@ name: ple-smoke
 #
 # Needs two repository secrets (Settings > Secrets and variables > Actions):
 #   HF_TOKEN        read token for the gated dev dataset
-#   GEMINI_API_KEY  free Google AI Studio key
+#   GEMINI_API_KEY  free Google AI Studio key (flash-lite: 500 requests a day;
+#                   a flash model gets only 20, which one task spends in minutes)
 
 on:
   workflow_dispatch:
@@ -16,10 +17,10 @@ on:
         default: wind-diaphragm-shear,seismic-diaphragm-shear
       model_api:
         description: model_api for this local run (free AI Studio key)
-        default: gemini/gemini-3.8-flash
+        default: gemini/gemini-3.5-flash-lite
       max_steps:
         description: Model turns per task before the harness asks for its summary
-        default: "30"
+        default: "120"
       run_seconds:
         description: Wall-clock cap; on expiry Harbor is asked to cancel and results are still written
         default: "9000"
