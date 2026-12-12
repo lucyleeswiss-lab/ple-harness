@@ -8,13 +8,13 @@
 # runnable on any Linux machine that has Docker and uv:
 #
 #   HF_TOKEN=... GEMINI_API_KEY=... TASKS=wind-diaphragm-shear \
-#     MODEL_API=gemini/gemini-3.8-flash MAX_STEPS=30 bash scripts/smoke_run.sh
+#     MODEL_API=gemini/gemini-3.5-flash-lite MAX_STEPS=30 bash scripts/smoke_run.sh
 #
 # Environment:
 #   HF_TOKEN        read token with access to google/physical-engineerings-last-exam
 #   GEMINI_API_KEY  free AI Studio key (only for gemini/<model> runs)
 #   TASKS           comma-separated dev task ids (checks-graded ones)
-#   MODEL_API       model_api for this run, e.g. gemini/gemini-3.8-flash
+#   MODEL_API       model_api for this run, e.g. gemini/gemini-3.5-flash-lite
 #   MAX_STEPS       model turns per task before the harness asks for its summary
 #   RUN_SECONDS     wall-clock cap; on expiry Harbor is asked to cancel
 #   KIT_COMMIT      google-research/ple commit the evaluator is taken from
@@ -26,7 +26,10 @@
 set -euo pipefail
 
 TASKS="${TASKS:-wind-diaphragm-shear,seismic-diaphragm-shear}"
-MODEL_API="${MODEL_API:-gemini/gemini-3.8-flash}"
+# The free AI Studio tier gives a flash model only 20 requests a day (money
+# measured 2026-09/2026-12: flash-lite 500, flash 20), which one task spends in
+# minutes; flash-lite is the model a free key can actually run a dev task on.
+MODEL_API="${MODEL_API:-gemini/gemini-3.5-flash-lite}"
 MAX_STEPS="${MAX_STEPS:-30}"
 RUN_SECONDS="${RUN_SECONDS:-9000}"
 KIT_COMMIT="${KIT_COMMIT:-5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2}"

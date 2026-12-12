@@ -321,6 +321,15 @@ async def solve(session):
     except openai.APIError as exc:
       if await recover(session, messages, exc, waits, WRAP_UP_SEC):
         continue
+      if getattr(exc, "status_code", None) == 429:
+        # The day's request quota is gone, so no retry inside this task can
+        # succeed: end here and let the grader score what is already on disk
+        # instead of failing the run with nothing.
+        await session.log("rate limit reached; ending with the deliverables on disk")
+        return session.final_message or (
+            "Stopped early: the model's daily request quota ran out. The"
+            " deliverables already written are the result of this run."
+        )
       raise
     waits = iter(RETRY_WAITS)
     turns += 1
