@@ -17,17 +17,18 @@ itself, and on the turns below it speaks, whether or not the model would have:
 | Turn | What the harness does |
 |---|---|
 | 5 | `corpus_index` before reading: index the documents, note each parameter with the clause that sets it |
-| 12 | write `output/checklist.json` (files, sheets, columns, minimum rows, layers, page count, wording) and start the register |
-| 20 | one analysis script feeds one build script, so every row is computed |
-| 28 | **the first COMPLETE `output/submission.zip` is due**: from here the archive must exist and always be the newest |
-| 24, then every 6 | **harness audit**: `tools/submission_check.py` reports what the archive really contains, as a message |
-| 45 | stop exploring; work the audit loop |
-| 12-turn steps | older tool results are shortened to keep the context flat |
+| 8 | a `templates/` file fixes the schema: its sheet names, columns and JSON keys are required |
+| 30 | **register staged**: `corpus_index --register` writes `register_draft.tsv` quoting real clauses; the model files those rows in the workbook |
+| 40 | **the archive is due**: a complete `output/submission.zip`, rough numbers included, from one re-runnable build script |
+| 46 | if turn 46 arrives with no archive, reminders start; at 52 the harness writes a skeleton from `templates/` |
+| 56, then every 12 | **harness audit** of the archive, as a message; a gap the last audit already named is called out as unfixed |
+| 60 | work the audit loop: rebuild, check, fix the largest gap |
 
-If turn 32 arrives with no archive on disk, the harness writes a skeleton from
-the task's own `templates/` (`tools/skeleton_zip.py`): the required files, the
-template sheets and columns, a four-page letter PDF. It is a floor, not an
-answer, and a run that ends with nothing scores zero.
+The cadence is deliberately late and sparse: runs 5-7 measured that an early
+build with frequent audits turns a lite model into a polisher of a thin package
+(0.000, 0.068, 0.029 against run 4's 0.110). Context compaction is off and tool
+results clip at 20,000 characters for the same reason — run 4, the best score so
+far, ran that way.
 
 ## Tools
 

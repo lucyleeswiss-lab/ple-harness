@@ -63,7 +63,10 @@ WRAP_UP = {
 # A longer tool result loses its middle. A task dump is mostly read twice for
 # two different lines, so keep the head and the tail and let the model narrow
 # the next call.
-RESULT_CHARS = int(os.environ.get("RESULT_CHARS") or "8000")
+# Run 4, which still holds the best score, ran with the sample's 20,000: a task
+# document is read for many numbers at once, and a clipped result sends the model
+# back for the same file. Measure before cutting this.
+RESULT_CHARS = int(os.environ.get("RESULT_CHARS") or "20000")
 # Seconds between retries once the SDK's own quick retries are exhausted.
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word a 400 saying the conversation no longer fits the context
@@ -101,37 +104,27 @@ MILESTONES = (
         "mode 'list' shows every document; mode 'clauses' with `doc` reads one. "
         "Write `notes.md` with each parameter you will use and the document and "
         "clause that sets it."),
-    (12, "Milestone (turn 12): write `output/checklist.json` - what a complete "
-         "package must contain, as assertions you can run: each file in the "
-         "archive, each sheet with its exact column names and minimum row count, "
-         "each drawing layer that must carry content, the page count and required "
-         "wording of a PDF. A template file in `templates/` fixes the schema: its "
-         "sheet names, column headers and JSON keys are required, not suggestions."),
-    (18, "Milestone (turn 18): the numbers come before the polish. Put the whole "
-         "analysis in ONE computation script; the build script reads its output. "
-         "Never type a number into the build script by hand - a schedule written "
-         "that way repeats one value in every row and fails its agreement checks."),
+    (8, "Milestone (turn 8): a template file in `templates/` fixes the schema: its "
+        "sheet names, column headers and JSON keys are required, not suggestions."),
     (40, "Milestone (turn 40): the analysis is what earns the score, and the "
          "archive is due now. Build a COMPLETE `output/submission.zip` from the "
-         "analysis you have, rough numbers included, with one build script you can "
-         "re-run. From here the archive must always exist and always be the newest "
-         "you can make it."),
-    (55, "Milestone (turn 55): stop exploring documents. Work the audit: rebuild, "
-         "check, fix the largest gap, repeat. Fill the register with every "
-         "requirement the design satisfies; a satisfied requirement that is not "
-         "registered earns nothing."),
+         "analysis you have, with one build script you can re-run. From here the "
+         "archive must always exist and always be the newest you can make it."),
+    (60, "Milestone (turn 60): work the audit: rebuild, check, fix the largest "
+         "gap, repeat. A satisfied requirement that is not registered earns "
+         "nothing."),
 )
 # The model does its best engineering before it has an archive to polish, and a
 # lite model asked to build early builds a thin package and then keeps polishing
 # it: run 5 spent 102 turns on that and satisfied 4 of 36 families, where a
 # single late build (run 4) satisfied 16. So the first draft comes late enough to
 # be complete, and early enough to be improved.
-DRAFT_TURN = 42        # a complete archive must exist by this turn
-DRAFT_GRACE = 5        # turns of reminders before the harness writes a skeleton
-REGISTER_TURN = 32     # the harness stages a draft clause register for the model
-AUDIT_EVERY = 8        # turns between harness-run audits of the archive
-AUDIT_START = 46       # first audit turn
-COMPACT_EVERY = 12     # turns between context cuts
+DRAFT_TURN = 46        # a complete archive must exist by this turn
+DRAFT_GRACE = 6        # turns of reminders before the harness writes a skeleton
+REGISTER_TURN = 30     # the harness stages a draft clause register for the model
+AUDIT_EVERY = 12       # turns between harness-run audits of the archive
+AUDIT_START = 56       # first audit turn
+COMPACT_EVERY = 0      # turns between context cuts (0: never; run 4 never cut)
 KEEP_FULL = 8          # most recent tool results left intact by a context cut
 SKELETON = os.path.join(HERE, "tools", "skeleton_zip.py")
 HARNESS_SCRIPTS = {
@@ -514,7 +507,7 @@ async def after_turn(session, task, messages, turns):
                       "used: `corpus_index` mode 'values' names the clause that states it. A "
                       "requirement you satisfied but did not register earns nothing."),
       })
-  if turns and turns % COMPACT_EVERY == 0:
+  if COMPACT_EVERY and turns % COMPACT_EVERY == 0:
     compact(messages)
   exists, size, mtime = await task.state()
   if not exists and turns >= DRAFT_TURN:
