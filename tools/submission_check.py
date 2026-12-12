@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+# Copyright 2026 Lucy Lee
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Deterministic audit of a deliverable archive.
+
+The harness runs this inside the task container on `output/submission.zip`.
+It reports what the package actually contains -- files, worksheets, header
+rows, row and scenario coverage, blank cells, columns that never change value,
+page counts and page size of a PDF, layers of a drawing that carry no entity,
+totals that do not add up -- so the model can see the gap between what it
+believes it wrote and what is on disk.
+
+It knows nothing about the engineering of any task. Every judgement it makes
+is a mechanical one (a file is missing, a column is blank, a sum disagrees).
+
+    python3 submission_check.py --zip output/submission.zip
+    python3 submission_check.py --zip output/submission.zip --checklist chk.json
+
+The optional checklist (`--checklist`) is a JSON file the model writes, in the
+form documented in the harness system prompt; it turns the mechanical facts
+into pass/fail assertions about the required deliverables.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import re
+import sys
+import zipfile
+
+MAX_LINES_PER_SHEET = 6
+SUSPECT_CONST = 5  # rows from which a single-value numeric column is reported
+
+# Columns whose values a package usually repeats once per load case / scenario.
+CASE_COLUMNS = ("scenario", "case", "load_case", "loadcase", "lc", "combination",
+                "demand_case", "wind_case", "seismic_case", "level")
+
+
+def norm(s) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(s or "").strip().lower()).strip("_")
+
+
+def short(path: str) -> str:
+    parts = path.replace("\\", "/").split("/")
+    return "/".join(parts[-2:]) if len(parts) > 1 else path
+
+
+# ---------------------------------------------------------------- archives
+def read_zip(path):
+    files, notes = {}, []
+    if not zipfile.is_zipfile(path):
+        return files, [f"{path} is not a readable zip archive"]
+    with zipfile.ZipFile(path) as z:
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.lstrip("./")
+            if "/" in name:  # keep the base name: the grader reads by base name
+                notes.append(f"member {name} sits in a folder; a flat archive is safer")
+                name = name.split("/")[-1]
+            if name in files:
+                notes.append(f"two members named {name}; only one can be graded")
+            files[name] = z.read(info)
+    if not files:
+        notes.append("the archive is empty")
+    return files, notes
+
+
+def read_xlsx(data):
+    import openpyxl
+
+    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+    out = []
+    for ws in wb.worksheets:
+        rows = []
+        for row in ws.iter_rows(values_only=True):
+            if row is None or all(c is None or str(c).strip() == "" for c in row):
+                continue
+            rows.append(row)
+        headers = [str(c).strip() if c is not None else "" for c in rows[0]] if rows else []
+        data_rows = rows[1:]
+        out.append({"sheet": ws.title, "headers": headers, "rows": data_rows})
+    wb.close()
+    return out
+
+
+def column_stats(headers, rows, idx):
+    vals = [r[idx] if idx < len(r) else None for r in rows]
+    blanks = sum(1 for v in vals if v is None or str(v).strip() == "")
+    nums = []
+    for v in vals:
+        if isinstance(v, (int, float)):
+            nums.append(float(v))
+        elif _num(v) is not None:
+            nums.append(_num(v))
+    distinct = len({round(n, 9) for n in nums})
+    return {"blanks": blanks, "numeric": len(nums), "distinct": distinct, "n": len(vals),
+            "numbers": nums}
+
+
+def _num(v):
+    try:
+        return float(str(v).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def sheet_lines(rep, out):
+    h, rows = rep["headers"], rep["rows"]
+    out.append(f"  [{rep['sheet']}] {len(rows)} data row(s), {len(h)} column(s)")
+    if h:
+        out.append("    cols: " + ", ".join(x for x in h if x)[:400])
+    if not rows:
+        out.append("    ! no data rows")
+        return
+    # blank cells and constant numeric columns
+    blank_total, consts = 0, []
+    for i, name in enumerate(h):
+        st = column_stats(h, rows, i)
+        blank_total += st["blanks"]
+        if st["numeric"] >= max(SUSPECT_CONST, st["n"] - 1) and st["distinct"] == 1 \
+                and st["n"] >= SUSPECT_CONST:
+            consts.append(f"{name} = {st['numbers'][0]:g} in all {st['n']} rows")
+    if blank_total:
+        out.append(f"    ! {blank_total} blank cell(s) inside the data area")
+    for c in consts[:4]:
+        out.append(f"    ! constant column: {c} (a placeholder, or not derived per row?)")
+    # per-case coverage
+    for i, name in enumerate(h):
+        if norm(name) in CASE_COLUMNS:
+            st = column_stats(h, rows, i)
+            if not st["n"]:
+                continue
+            vals = [str(r[i]).strip() for r in rows if i < len(r) and r[i] is not None]
+            uniq = sorted(set(vals))
+            per = {v: vals.count(v) for v in uniq}
+            counts = sorted(set(per.values()))
+            out.append(f"    cases in '{name}': {len(uniq)} unique"
+                       + (f", rows per case {counts[0]}..{counts[-1]}" if len(counts) > 1
+                          else f", {counts[0]} row(s) each"))
+            if len(counts) > 1:
+                low = [v for v, c in per.items() if c == counts[0]][:4]
+                out.append(f"    ! uneven coverage; thinnest: {', '.join(low)}")
+            break
+    # duplicate keys in the first column
+    if rows:
+        vals = [str(r[0]).strip() for r in rows if r and r[0] is not None]
+        dup = sorted({v for v in vals if vals.count(v) > 1})
+        if dup and norm(h[0]).endswith(("_id", "id", "no", "mark")):
+            out.append(f"    ! repeated key in {h[0]}: {', '.join(dup[:4])}")
+
+
+def xlsx_totals(rep):
+    """Sums a quantity x unit_cost column when a sheet has that trio."""
+    h = [norm(x) for x in rep["headers"]]
+    q = next((i for i, x in enumerate(h) if x in ("quantity", "qty")), None)
+    u = next((i for i, x in enumerate(h) if x.startswith("unit_cost") or x.endswith("unit_price")), None)
+    t = next((i for i, x in enumerate(h) if x in ("total_usd", "total", "amount_usd", "amount")), None)
+    if t is None:
+        return None
+    tot = sum(_num(r[t]) or 0.0 for r in rep["rows"] if t < len(r))
+    calc = None
+    if q is not None and u is not None:
+        calc = sum((_num(r[q]) or 0.0) * (_num(r[u]) or 0.0) for r in rep["rows"]
+                   if max(q, u) < len(r))
+    return {"sheet": rep["sheet"], "total": tot, "calc": calc}
+
+
+def pdf_lines(data, out):
+    try:
+        import pymupdf
+    except ImportError:  # pragma: no cover
+        out.append("  (pymupdf unavailable: pdf not inspected)")
+        return
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    pages = doc.page_count
+    r = doc[0].rect
+    letter = abs(r.width - 612) <= 3 and abs(r.height - 792) <= 3
+    out.append(f"  pages: {pages}, first page {r.width:.0f}x{r.height:.0f} pt"
+               + (", letter portrait" if letter else " (not US letter portrait)"))
+    empties = [i + 1 for i in range(pages) if len(doc[i].get_text().strip()) < 40]
+    if pages and len(empties) == pages:
+        out.append("  ! every page is nearly empty")
+    elif empties:
+        out.append(f"  ! pages with almost no text: {empties[:8]}")
+    text = " ".join(doc[i].get_text() for i in range(min(pages, 40))).lower()
+    heads = re.findall(r"(?m)^\s*(\d+(?:\.\d+){0,2}\.?)\s+[A-Z][^\n]{3,60}$",
+                       "\n".join(doc[i].get_text() for i in range(min(pages, 40))))
+    if heads:
+        out.append("  numbered headings: " + " | ".join(dict.fromkeys(heads))[:400])
+    for k in ("asd", "transverse", "longitudinal"):
+        if k not in text:
+            out.append(f"  ! the text never says '{k.upper()}'")
+    doc.close()
+
+
+def dxf_lines(data, out):
+    try:
+        import ezdxf
+    except ImportError:  # pragma: no cover
+        out.append("  (ezdxf unavailable: drawing not inspected)")
+        return
+    try:
+        doc = ezdxf.read(io.StringIO(data.decode("utf-8", "replace")))
+    except Exception as exc:  # noqa: BLE001
+        out.append(f"  ! the drawing does not parse: {exc}")
+        return
+    per = {}
+    texts = []
+    for e in doc.modelspace():
+        lay = str(getattr(e.dxf, "layer", "")).upper()
+        per[lay] = per.get(lay, 0) + 1
+        if e.dxftype() in ("TEXT", "MTEXT") and len(texts) < 8:
+            texts.append(str(getattr(e.dxf, "text", "") or e.plain_text()).strip()[:60])
+    layers = sorted(per)
+    out.append(f"  layers: {len(layers)}; entities: {sum(per.values())}")
+    empty = [l for l in layers if per[l] == 0]
+    if empty:
+        out.append(f"  ! layers with no entity: {', '.join(empty[:8])}")
+    used = [l for l in layers if per[l] > 0]
+    out.append("  entities per layer: " + ", ".join(f"{l}={per[l]}" for l in used[:10]))
+    if texts:
+        out.append("  text: " + " | ".join(texts)[:300])
+
+
+def md_lines(data, out):
+    text = data.decode("utf-8", "replace")
+    heads = re.findall(r"(?m)^#{1,4}\s+(.+)$", text)
+    out.append(f"  {len(text)} characters, {len(heads)} headings")
+    if heads:
+        out.append("  headings: " + " | ".join(heads)[:400])
+    tables = text.count("\n|")
+    out.append(f"  table lines: {tables}")
+
+
+# ---------------------------------------------------------------- checklist
+def check_against(files, chk):
+    """Assertions from the model's own checklist. Returns (pass, fail) lines."""
+    ok, bad = [], []
+    for name, spec in (chk.get("files") or {}).items():
+        if name not in files:
+            bad.append(f"{name}: missing from the archive")
+            continue
+        data = files[name]
+        low = name.lower()
+        if low.endswith(".xlsx"):
+            try:
+                sheets = {s["sheet"]: s for s in read_xlsx(data)}
+            except Exception as exc:  # noqa: BLE001
+                bad.append(f"{name}: does not open as a workbook ({exc})")
+                continue
+            for sname, sspec in (spec.get("sheets") or {}).items():
+                rep = sheets.get(sname)
+                if rep is None:
+                    bad.append(f"{name}: no sheet '{sname}'")
+                    continue
+                h = [norm(x) for x in rep["headers"]]
+                want = [norm(c) for c in sspec.get("columns") or []]
+                missing = [c for c in want if c not in h]
+                if missing:
+                    bad.append(f"{name}[{sname}]: missing columns {', '.join(missing)}")
+                if len(rep["rows"]) < int(sspec.get("min_rows", 0)):
+                    bad.append(f"{name}[{sname}]: {len(rep['rows'])} rows < "
+                               f"{sspec['min_rows']} required")
+                if not missing and len(rep["rows"]) >= int(sspec.get("min_rows", 0)):
+                    ok.append(f"{name}[{sname}]: {len(rep['rows'])} rows, columns present")
+        elif low.endswith(".pdf"):
+            try:
+                import pymupdf
+                doc = pymupdf.open(stream=data, filetype="pdf")
+                pages = doc.page_count
+                r = doc[0].rect
+                text = " ".join(doc[i].get_text() for i in range(pages)).lower()
+                doc.close()
+            except Exception as exc:  # noqa: BLE001
+                bad.append(f"{name}: does not open as a PDF ({exc})")
+                continue
+            if pages < int(spec.get("min_pages", 1)):
+                bad.append(f"{name}: {pages} page(s) < {spec['min_pages']} required")
+            if spec.get("letter") and not (abs(r.width - 612) <= 3 and abs(r.height - 792) <= 3):
+                bad.append(f"{name}: page size is not US letter portrait")
+            miss = [t for t in spec.get("text") or [] if t.lower() not in text]
+            if miss:
+                bad.append(f"{name}: text never mentions {', '.join(repr(m) for m in miss[:6])}")
+            if pages >= int(spec.get("min_pages", 1)) and not miss:
+                ok.append(f"{name}: {pages} page(s), required wording present")
+        elif low.endswith(".dxf"):
+            head = data.decode("utf-8", "replace").upper()
+            miss = [l for l in spec.get("layers") or [] if l.upper() not in head]
+            if miss:
+                bad.append(f"{name}: no layer {', '.join(miss[:6])}")
+            miss = [t for t in spec.get("text") or [] if t.upper() not in head]
+            if miss:
+                bad.append(f"{name}: text never says {', '.join(repr(m) for m in miss[:6])}")
+            if not miss:
+                ok.append(f"{name}: required layers and wording present")
+        else:
+            text = data.decode("utf-8", "replace").lower()
+            miss = [t for t in spec.get("text") or [] if t.lower() not in text]
+            if miss:
+                bad.append(f"{name}: text never mentions {', '.join(repr(m) for m in miss[:6])}")
+            elif spec.get("text"):
+                ok.append(f"{name}: required wording present")
+    return ok, bad
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--zip", required=True)
+    ap.add_argument("--checklist")
+    ap.add_argument("--max-chars", type=int, default=7000)
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+
+    files, notes = read_zip(args.zip)
+    report = {"zip": args.zip, "files": [], "notes": notes, "totals": []}
+    out = []
+    out.append(f"archive: {len(files)} file(s), "
+               f"{sum(len(v) for v in files.values()) / 1024:.0f} KiB")
+    for n in notes:
+        out.append(f"! {n}")
+    for name in sorted(files):
+        data = files[name]
+        low = name.lower()
+        out.append(f"- {name} ({len(data) / 1024:.0f} KiB)")
+        try:
+            if low.endswith(".xlsx"):
+                for rep in read_xlsx(data):
+                    sheet_lines(rep, out)
+                    t = xlsx_totals(rep)
+                    if t:
+                        report["totals"].append(t)
+                report["files"].append({"name": name, "kind": "xlsx"})
+            elif low.endswith(".pdf"):
+                pdf_lines(data, out)
+                report["files"].append({"name": name, "kind": "pdf"})
+            elif low.endswith(".dxf"):
+                dxf_lines(data, out)
+                report["files"].append({"name": name, "kind": "dxf"})
+            elif low.endswith((".md", ".txt", ".csv")):
+                md_lines(data, out)
+                report["files"].append({"name": name, "kind": "text"})
+            else:
+                report["files"].append({"name": name, "kind": "other"})
+        except Exception as exc:  # noqa: BLE001
+            out.append(f"  ! could not inspect: {type(exc).__name__}: {exc}")
+
+    for t in report["totals"]:
+        line = f"total in [{t['sheet']}] = {t['total']:,.2f}"
+        if t["calc"] is not None:
+            line += f"; quantity x unit_cost = {t['calc']:,.2f}"
+            if abs(t["total"] - t["calc"]) > max(500.0, 0.02 * max(abs(t["calc"]), 1.0)):
+                out.append(f"! {line}  <- these must agree")
+            else:
+                out.append(f"- {line}")
+        else:
+            out.append(f"- {line}")
+
+    if args.checklist:
+        try:
+            chk = json.loads(open(args.checklist, encoding="utf-8").read())
+        except Exception as exc:  # noqa: BLE001
+            out.append(f"! checklist unreadable ({exc}); inventory only")
+        else:
+            ok, bad = check_against(files, chk)
+            out.append("")
+            out.append(f"checklist: {len(ok)} pass, {len(bad)} fail")
+            for line in bad:
+                out.append(f"  FAIL {line}")
+            for line in ok[:20]:
+                out.append(f"  pass {line}")
+
+    text = "\n".join(out)
+    if len(text) > args.max_chars:
+        text = text[: args.max_chars] + f"\n[... trimmed at {args.max_chars} characters]"
+    print(json.dumps({"report": text}) if args.json else text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

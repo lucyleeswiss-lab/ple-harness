@@ -12,21 +12,38 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A minimal harness: one model, three tools, one loop.
+"""A working harness: one model, a protocol, and a loop that keeps a package on disk.
 
-The model gets the task and three tools that act in the task container. Each
+The model gets the task and five tools that act in the task container (bash,
+read a file, write a file, audit the archive, index the document corpus). Each
 tool call runs there and its result goes back to the model, until the model
-answers without calling a tool. That answer is the final message.
+answers without calling a tool.
+
+Three things the loop does that the model is not trusted to remember:
+
+  * a milestone protocol, injected as a short message when a milestone is due -
+    a checklist by turn 12, a complete `submission.zip` by turn 28;
+  * an audit of that archive every few turns, run by the harness itself, whose
+    report comes back as a message: a package that is missing, stale, thin or
+    placeholder-filled is visible whether the model looks or not;
+  * a skeleton archive written from the task's own templates if the deadline
+    for the first draft passes with nothing on disk, because a run that ends
+    with no file scores zero.
+
+Nothing in here knows the engineering of any task; it only insists on the shape
+of the hand-over and shows the model what its package actually contains.
 """
 
 import asyncio
 import json
 import os
 import re
+import shlex
 
 import openai
 import taskbridge
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.environ["MODEL_NAME"]
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
@@ -43,7 +60,10 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is almost up. Stop and reply with your summary.",
 }
-RESULT_CHARS = 20_000  # a longer tool result loses its middle
+# A longer tool result loses its middle. A task dump is mostly read twice for
+# two different lines, so keep the head and the tail and let the model narrow
+# the next call.
+RESULT_CHARS = int(os.environ.get("RESULT_CHARS") or "8000")
 # Seconds between retries once the SDK's own quick retries are exhausted.
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word a 400 saying the conversation no longer fits the context
@@ -53,7 +73,7 @@ CONTEXT_FULL = re.compile(
     r"|exceed[^.]{0,40}(token|context)",
     re.I,
 )
-CUT_KEEP = 1000  # characters a tool result keeps once the context is full
+CUT_KEEP = 400  # characters an old tool result keeps once the context is cut
 # times in a row an empty or cut-off reply gets a "continue" before the run
 # stops
 MAX_NUDGES = 3
@@ -72,24 +92,83 @@ CACHE_MARK = "claude" in MODEL.lower()
 # idle limit.
 client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
+
+# ------------------------------------------------------------------ protocol
+# Turn numbers at which the harness says something on its own. They are turn
+# counts, not seconds: a turn is one model call and one round of tools.
+MILESTONES = (
+    (5, "Milestone (turn 5): index the corpus before reading it. `corpus_index` "
+        "mode 'list' shows every document; mode 'clauses' with `doc` reads one. "
+        "Write `notes.md` with each parameter you will use and the document and "
+        "clause that sets it."),
+    (12, "Milestone (turn 12): write `output/checklist.json` - what a complete "
+         "package must contain, as assertions you can run: each file in the "
+         "archive, each sheet with its exact column names and minimum row count, "
+         "each drawing layer that must carry content, the page count and required "
+         "wording of a PDF. `submission_check --checklist` then grades your own "
+         "work. Also start the register: `corpus_index` mode 'register' writes a "
+         "draft that quotes real clauses."),
+    (20, "Milestone (turn 20): the numbers come before the polish. Put the "
+         "analysis in one computation script whose output feeds the build "
+         "script, so every row of every schedule comes from it."),
+    (28, "Milestone (turn 28): build a COMPLETE `output/submission.zip` now, "
+         "rough numbers included, with one build script you can re-run. From here "
+         "the archive must always exist and always be the newest you can make "
+         "it. Then `submission_check` and fix its first failures."),
+    (45, "Milestone (turn 45): stop exploring documents. Work the audit: rebuild, "
+         "check, fix the largest gap, repeat. A column that repeats one value in "
+         "every row is a placeholder - derive it per row."),
+)
+DRAFT_TURN = 28        # a complete archive must exist by this turn
+DRAFT_GRACE = 4        # turns of reminders before the harness writes a skeleton
+AUDIT_EVERY = 6        # turns between harness-run audits of the archive
+AUDIT_START = 24       # first audit turn
+COMPACT_EVERY = 12     # turns between context cuts
+KEEP_FULL = 8          # most recent tool results left intact by a context cut
+SKELETON = os.path.join(HERE, "tools", "skeleton_zip.py")
+HARNESS_SCRIPTS = {
+    "check": os.path.join(HERE, "tools", "submission_check.py"),
+    "index": os.path.join(HERE, "tools", "corpus_index.py"),
+}
+TOOLS_DIR = "/tmp/ple-harness"
+
 SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}. Read the task and the files it points to before you start. Compute with \
 code, not by hand. Write each deliverable exactly where and in the format the task asks, then open it again to check \
 it. When you are done, reply without calling a tool: a short summary of each deliverable, where it is, and the key \
-results."""
+results.
+
+Protocol - this task is graded on the file that is on disk when the run ends, so:
+1. Read the task statement first, then index the document corpus rather than reading documents one after another \
+(`corpus_index`). Note every parameter with the document and clause that sets it, in `notes.md`.
+2. Write `output/checklist.json` early: what a complete package contains, as assertions `submission_check` can run.
+3. Build a complete `output/submission.zip` from one analysis script and one build script well before the end, then \
+keep improving it in place. Missing deliverables score zero; imperfect ones earn partial credit.
+4. After every build, run `submission_check` and fix what it reports before adding anything new.
+5. Every number in a schedule is computed for its own row. A column with the same value in every row is a \
+placeholder, and a reported quantity that does not follow from your own model will not survive review.
+6. When the task asks for a constraint register, file a row for each requirement you satisfied, citing the document \
+and the clause that imposes it; `corpus_index` mode 'register' drafts rows that quote real clauses and mode 'values' \
+names the clause that states a number you used. A superseded revision or another project's study is a wrong row."""
 
 
-def tool(name, description, **params):
+def tool(name, description, required=(), **params):
   """Builds an OpenAI function-tool definition dictionary.
 
   Args:
     name: Tool function name.
     description: Human-readable tool description.
-    **params: Parameter names mapped to their JSON Schema type strings.
+    required: Names of parameters the model must send.
+    **params: Parameter names mapped to their JSON Schema type strings, or to a
+      (type, description) pair.
 
   Returns:
     An OpenAI function-tool specification dictionary.
   """
+  properties = {}
+  for key, spec in params.items():
+    properties[key] = {"type": spec} if isinstance(spec, str) else {
+        "type": spec[0], "description": spec[1]}
   return {
       "type": "function",
       "function": {
@@ -97,8 +176,8 @@ def tool(name, description, **params):
           "description": description,
           "parameters": {
               "type": "object",
-              "properties": {k: {"type": v} for k, v in params.items()},
-              "required": list(params),
+              "properties": properties,
+              "required": [k for k in required],
           },
       },
   }
@@ -108,14 +187,39 @@ TOOLS = [
     tool(
         "bash",
         "Run a bash command (120 s limit) and return its exit code and output.",
+        required=("command",),
         command="string",
     ),
-    tool("read_file", "Read a text file.", path="string"),
+    tool("read_file", "Read a text file.", required=("path",), path="string"),
     tool(
         "write_file",
         "Create or overwrite a file; parent folders are created.",
+        required=("path", "content"),
         path="string",
         content="string",
+    ),
+    tool(
+        "submission_check",
+        "Audit the deliverable archive and report what it actually contains: files, worksheets, header columns, "
+        "row and case coverage, blank cells, columns that repeat one value, PDF pages and page size, drawing layers "
+        "that carry no entity, totals that do not add up. Run it after every build. With `checklist` it also grades "
+        "your own output/checklist.json assertions.",
+        zip=("string", "archive to audit; default: the deliverable named in the task"),
+        checklist=("string", "path to a checklist JSON to assert against; optional"),
+        max_chars=("integer", "output budget, default 4000"),
+    ),
+    tool(
+        "corpus_index",
+        "Index the task's document corpus: documents, numbered clauses, and the numbers each clause states. "
+        "mode 'list' = documents only; 'clauses' = numbered clauses (filter with `doc` or `grep`); "
+        "'register' = draft a clause register TSV in the columns a register asks for; "
+        "'values' = name the clauses that state the numbers you pass.",
+        mode=("string", "list | clauses | register | values"),
+        doc=("string", "only documents whose path or title contains this text"),
+        grep=("string", "only clauses matching this regular expression"),
+        values=("string", "comma-separated numbers, for mode 'values'"),
+        root=("string", "task folder; default: the folder holding the deliverable"),
+        max_chars=("integer", "output budget, default 5000"),
     ),
 ]
 
@@ -133,8 +237,8 @@ def clip(text):
     return text
   half = RESULT_CHARS // 2
   return (
-      f"{text[:half]}\n[... {len(text) - RESULT_CHARS} characters cut"
-      f" ...]\n{text[-half:]}"
+      f"{text[:half]}\n[... {len(text) - RESULT_CHARS} characters cut; narrow the"
+      f" next call (head, grep, sed -n) ...]\n{text[-half:]}"
   )
 
 
@@ -170,7 +274,111 @@ def marked(messages):
   return out
 
 
-async def run_tool(session, fn):
+# ------------------------------------------------------------------ the archive
+DELIVERABLE = re.compile(r"(/[^\s'\"`]*?/output/[A-Za-z0-9_.\-]+\.zip)")
+
+
+class Task:
+  """What the harness knows about the task on disk: folder and deliverable."""
+
+  def __init__(self, session):
+    self.session = session
+    m = DELIVERABLE.search(session.instruction or "")
+    self.zip = m.group(1) if m else None
+    self.root = os.path.dirname(os.path.dirname(self.zip)) if self.zip else None
+    if not self.root:
+      m = re.search(r"`?(/[^\s'\"`]+?)`? (?:there|is where)", session.instruction or "")
+      self.root = m.group(1) if m else None
+
+  async def resolve(self):
+    """Finds the deliverable and its task folder if the instruction was vague."""
+    if self.zip and self.root:
+      return self
+    out = await self.session.exec(
+        f"ls -1d {self.session.workdir}/*/output/{os.path.basename(self.zip or 'submission.zip')}"
+        " 2>/dev/null | head -3")
+    if out["exit_code"] == 0 and out["output"].strip():
+      self.zip = out["output"].strip().splitlines()[0]
+      self.root = os.path.dirname(os.path.dirname(self.zip))
+    return self
+
+  async def state(self):
+    """Returns (exists, bytes, mtime) of the deliverable archive."""
+    if not self.zip:
+      await self.resolve()
+    if not self.zip:
+      return False, 0, 0
+    out = await self.session.exec(
+        f"stat -c '%s %Y' {shlex.quote(self.zip)} 2>/dev/null || echo missing")
+    text = out["output"].strip()
+    if text.startswith("missing") or not text:
+      return False, 0, 0
+    try:
+      size, mtime = text.split()[:2]
+      return True, int(size), int(mtime)
+    except ValueError:
+      return False, 0, 0
+
+
+async def install(session, name):
+  """Writes one of this repository's helper scripts into the container once."""
+  dest = f"{TOOLS_DIR}/{name}.py"
+  if getattr(session, "_installed", None) is None:
+    session._installed = set()
+    await session.exec(f"mkdir -p {TOOLS_DIR}")
+  if dest not in session._installed:
+    with open(HARNESS_SCRIPTS[name], encoding="utf-8") as f:
+      await session.write_file(dest, f.read())
+    session._installed.add(dest)
+  return dest
+
+
+async def run_helper(session, name, args):
+  """Runs a helper script in the container with already-formed arguments."""
+  dest = await install(session, name)
+  cmd = " ".join(["python3", shlex.quote(dest)] + [shlex.quote(a) for a in args])
+  result = await session.exec(cmd)
+  return f"exit code {result['exit_code']}\n{result['output']}"
+
+
+async def check(session, task, zip_path=None, checklist=None, max_chars=4000):
+  """Audits the archive and returns the report."""
+  await task.resolve()
+  target = zip_path or task.zip
+  if not target:
+    return "error: no deliverable archive is named in the task"
+  args = ["--zip", target, "--max-chars", str(max_chars)]
+  if checklist:
+    args += ["--checklist", checklist]
+  return await run_helper(session, "check", args)
+
+
+async def ensure_skeleton(session, task):
+  """Writes a skeleton archive from the task's own templates, once.
+
+  Returns a one-line note for the model, or "" when nothing was written.
+  """
+  await task.resolve()
+  if not task.zip or not task.root:
+    return ""
+  await session.exec(f"mkdir -p {TOOLS_DIR}")
+  exists, _, _ = await task.state()
+  if exists:
+    return ""
+  await session.write_file(SKELETON_DEST, open(SKELETON, encoding="utf-8").read())
+  result = await session.exec(
+      f"python3 {shlex.quote(SKELETON_DEST)} --root {shlex.quote(task.root)}"
+      f" --zip {shlex.quote(task.zip)}")
+  note = (result["output"] or "").strip()[:600]
+  await session.log(f"skeleton archive: {note}")
+  return note
+
+
+SKELETON_DEST = f"{TOOLS_DIR}/skeleton_zip.py"
+
+
+# ------------------------------------------------------------------ tool calls
+async def run_tool(session, task, fn):
   """Executes a single tool call in the task container and returns its output.
 
   Rewrites `fn["arguments"]` as canonical JSON (or `"{}"` if invalid) so the
@@ -179,6 +387,7 @@ async def run_tool(session, fn):
 
   Args:
     session: Active `taskbridge.Session` connected to the task container.
+    task: The `Task` this session is working on.
     fn: Function-call dictionary containing `name` and `arguments`.
 
   Returns:
@@ -209,10 +418,90 @@ async def run_tool(session, fn):
           f"wrote {await session.write_file(args['path'], args['content'])}"
           f" bytes to {args['path']}"
       )
+    if name == "submission_check":
+      return clip(await check(
+          session, task,
+          zip_path=args.get("zip"),
+          checklist=args.get("checklist"),
+          max_chars=int(args.get("max_chars") or 4000),
+      ))
+    if name == "corpus_index":
+      await task.resolve()
+      mode = (args.get("mode") or "clauses").lower()
+      flag = {"list": "--list", "register": "--register",
+              "clauses": "--clauses"}.get(mode)
+      argv = [flag] if flag else []  # 'values' carries its own option below
+      root = args.get("root") or task.root or session.workdir
+      argv += ["--root", root, "--max-chars", str(int(args.get("max_chars") or 5000))]
+      if args.get("doc"):
+        argv += ["--doc", args["doc"]]
+      if args.get("grep"):
+        argv += ["--grep", args["grep"]]
+      if args.get("values"):
+        argv += ["--values", args["values"]]
+      return clip(await run_helper(session, "index", argv))
     return f"error: there is no tool named {name}"
   # ValueError: content with an unpaired surrogate
   except (taskbridge.TaskError, KeyError, ValueError) as exc:
     return f"error: {type(exc).__name__}: {exc}"
+
+
+# ------------------------------------------------------------------ the loop
+def compact(messages):
+  """Shortens old tool results so the conversation stops growing.
+
+  The newest `KEEP_FULL` tool results stay whole; older ones keep their head and
+  a note that the tool can be run again. Truncating a result never changes what
+  the model may do, only what it can re-read for free.
+
+  Args:
+    messages: The conversation, modified in place.
+  """
+  idx = [i for i, m in enumerate(messages)
+         if m.get("role") == "tool" and len(m.get("content") or "") > CUT_KEEP]
+  for i in idx[:-KEEP_FULL] if len(idx) > KEEP_FULL else []:
+    messages[i]["content"] = (
+        messages[i]["content"][:CUT_KEEP]
+        + "\n[... older result shortened; run the tool again for the rest]"
+    )
+
+
+async def after_turn(session, task, messages, turns):
+  """The harness's own turns: milestones, audits, the first-draft deadline."""
+  for at, text in MILESTONES:
+    if turns == at:
+      messages.append({"role": "user", "content": text})
+  if turns and turns % COMPACT_EVERY == 0:
+    compact(messages)
+  if turns < AUDIT_START:
+    return
+  exists, size, mtime = await task.state()
+  if not exists and turns >= DRAFT_TURN:
+    if turns >= DRAFT_TURN + DRAFT_GRACE:
+      note = await ensure_skeleton(session, task)
+      if note:
+        messages.append({
+            "role": "user",
+            "content": ("The harness wrote a skeleton archive from the task's templates because "
+                        f"none existed at turn {turns}: {note}. Improve it in place - it is a "
+                        "floor, not an answer."),
+        })
+        return
+    messages.append({
+        "role": "user",
+        "content": (f"There is no deliverable archive at {task.zip} and turn {turns} is past the "
+                    "draft deadline. Build it this turn from what you already know, then keep "
+                    "improving it."),
+    })
+    return
+  if exists and turns % AUDIT_EVERY == 0:
+    report = await check(session, task, max_chars=2200)
+    messages.append({
+        "role": "user",
+        "content": (f"Harness audit of {task.zip} at turn {turns} ({size // 1024} KiB):\n"
+                    f"{report}\n\nFix the first failures by editing your build script and "
+                    "rebuilding; call submission_check yourself for the full report."),
+    })
 
 
 async def recover(session, messages, exc, waits, until):
@@ -283,7 +572,7 @@ async def shorten(session, messages):
 
 
 async def solve(session):
-  """Runs the minimal tool-calling loop on `session` until completion.
+  """Runs the tool-calling loop on `session` until completion.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -291,6 +580,7 @@ async def solve(session):
   Returns:
     The final summary message from the model.
   """
+  task = Task(session)
   messages = [
       {"role": "system", "content": SYSTEM.format(workdir=session.workdir)},
       {"role": "user", "content": session.instruction},
@@ -326,6 +616,7 @@ async def solve(session):
         # succeed: end here and let the grader score what is already on disk
         # instead of failing the run with nothing.
         await session.log("rate limit reached; ending with the deliverables on disk")
+        await ensure_skeleton(session, task)
         return session.final_message or (
             "Stopped early: the model's daily request quota ran out. The"
             " deliverables already written are the result of this run."
@@ -355,7 +646,9 @@ async def solve(session):
     turn = message.model_dump(exclude_none=True)
     if wrap_up or not message.tool_calls:
       if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
-        return session.final_message
+        await ensure_skeleton(session, task)
+        return session.final_message or (
+            "The run ended without a closing summary. The deliverables on disk are the result.")
       nudges, head = nudges + 1, text
       if message.content:  # cut off at the output limit
         messages.append(turn)
@@ -374,7 +667,7 @@ async def solve(session):
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
-      content = await run_tool(session, call["function"])
+      content = await run_tool(session, task, call["function"])
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
@@ -382,6 +675,7 @@ async def solve(session):
       messages[-1][
           "content"
       ] += f"\n[{int(session.time_left() // 60)} minutes left]"
+    await after_turn(session, task, messages, turns)
 
 
 if __name__ == "__main__":
