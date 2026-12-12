@@ -52,20 +52,33 @@ if [ -n "$missing" ]; then
 fi
 echo "keys present (values not printed)"
 
-# A hosted runner has ~14 GB free; the images for two checks tasks need room.
-if command -v sudo >/dev/null; then
+# A hosted runner has plenty of disk (the current ubuntu-latest image shows
+# ~90 GB free), so nothing is deleted here: an earlier version pruned the tool
+# cache and took `uv` with it. Only dangling Docker images go.
+if command -v docker >/dev/null; then
   df -h / | tail -1
-  sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-    /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
-    "${AGENT_TOOLSDIRECTORY:-/nonexistent}" 2>/dev/null || true
   sudo docker image prune -af >/dev/null 2>&1 || true
   df -h / | tail -1
 fi
 
+# uv comes from astral-sh/setup-uv in Actions, but the step's own record is what
+# matters here: find it wherever it landed, and install it if it is missing.
 if ! command -v uv >/dev/null; then
-  echo "uv is not installed (https://docs.astral.sh/uv/)" >&2
+  for d in "$HOME/.local/bin" /opt/hostedtoolcache/*/*/x64/bin /usr/local/bin; do
+    if [ -x "$d/uv" ]; then export PATH="$d:$PATH"; break; fi
+  done
+fi
+if ! command -v uv >/dev/null; then
+  echo "uv not on PATH; installing it into ~/.local/bin"
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  export PATH="$HOME/.local/bin:$PATH"
+  if [ -n "${GITHUB_PATH:-}" ]; then echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
+fi
+if ! command -v uv >/dev/null; then
+  echo "uv is not installed and could not be installed" >&2
   exit 1
 fi
+echo "uv: $(uv --version)"
 
 if ! command -v harbor >/dev/null && [ ! -x "$HOME/.local/bin/harbor" ]; then
   uv tool install "harbor==0.20.0" --with websockets
