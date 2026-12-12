@@ -111,22 +111,26 @@ MILESTONES = (
          "analysis in ONE computation script; the build script reads its output. "
          "Never type a number into the build script by hand - a schedule written "
          "that way repeats one value in every row and fails its agreement checks."),
-    (28, "Milestone (turn 28): build a COMPLETE `output/submission.zip` now, "
-         "rough numbers included, with one build script you can re-run. From here "
-         "the archive must always exist and always be the newest you can make "
-         "it. Then `submission_check` and fix its first failures."),
-    (34, "Milestone (turn 34): the archive exists. Spend the remaining turns on "
-         "the two things the audit cannot compute for you: every schedule row "
-         "derived from your own model, and the constraint register complete."),
-    (45, "Milestone (turn 45): stop exploring documents. Work the audit: rebuild, "
-         "check, fix the largest gap, repeat. A column that repeats one value in "
-         "every row is a placeholder - derive it per row."),
+    (40, "Milestone (turn 40): the analysis is what earns the score, and the "
+         "archive is due now. Build a COMPLETE `output/submission.zip` from the "
+         "analysis you have, rough numbers included, with one build script you can "
+         "re-run. From here the archive must always exist and always be the newest "
+         "you can make it."),
+    (55, "Milestone (turn 55): stop exploring documents. Work the audit: rebuild, "
+         "check, fix the largest gap, repeat. Fill the register with every "
+         "requirement the design satisfies; a satisfied requirement that is not "
+         "registered earns nothing."),
 )
-DRAFT_TURN = 28        # a complete archive must exist by this turn
-DRAFT_GRACE = 4        # turns of reminders before the harness writes a skeleton
-REGISTER_TURN = 14     # the harness stages a draft clause register for the model
+# The model does its best engineering before it has an archive to polish, and a
+# lite model asked to build early builds a thin package and then keeps polishing
+# it: run 5 spent 102 turns on that and satisfied 4 of 36 families, where a
+# single late build (run 4) satisfied 16. So the first draft comes late enough to
+# be complete, and early enough to be improved.
+DRAFT_TURN = 42        # a complete archive must exist by this turn
+DRAFT_GRACE = 5        # turns of reminders before the harness writes a skeleton
+REGISTER_TURN = 32     # the harness stages a draft clause register for the model
 AUDIT_EVERY = 8        # turns between harness-run audits of the archive
-AUDIT_START = 26       # first audit turn
+AUDIT_START = 46       # first audit turn
 COMPACT_EVERY = 12     # turns between context cuts
 KEEP_FULL = 8          # most recent tool results left intact by a context cut
 SKELETON = os.path.join(HERE, "tools", "skeleton_zip.py")
@@ -512,8 +516,6 @@ async def after_turn(session, task, messages, turns):
       })
   if turns and turns % COMPACT_EVERY == 0:
     compact(messages)
-  if turns < AUDIT_START:
-    return
   exists, size, mtime = await task.state()
   if not exists and turns >= DRAFT_TURN:
     if turns >= DRAFT_TURN + DRAFT_GRACE:
@@ -533,7 +535,9 @@ async def after_turn(session, task, messages, turns):
                     "improving it."),
     })
     return
-  if exists and turns % AUDIT_EVERY == 0:
+  if not exists or turns < AUDIT_START:
+    return
+  if turns % AUDIT_EVERY == 0:
     report = await check(session, task, max_chars=2200)
     gaps = [l.strip() for l in report.splitlines() if l.strip().startswith(("!", "FAIL"))]
     previous = getattr(session, "last_gaps", set())
@@ -549,7 +553,7 @@ async def after_turn(session, task, messages, turns):
       lead += (f"The register has {reg.group(1)} rows; the draft in your folder quotes {staged} "
                "clauses that bind this package. File them in the workbook.\n")
     if repeated:
-      lead = (f"{repeated} of these {len(gaps)} gaps are the ones the last audit already named. "
+      lead += (f"{repeated} of these {len(gaps)} gaps are the ones the last audit already named. "
               "Rebuilding unchanged is not a fix: the gap is in what your build script writes.\n")
     messages.append({
         "role": "user",
