@@ -1,0 +1,68 @@
+name: ple-smoke
+
+# Smoke run: two checks-graded dev tasks through the PLE kit's own evaluator
+# (Harbor + Docker) on a free AI Studio model. The work itself is in
+# scripts/smoke_run.sh, so this file only wires the secrets and the inputs.
+#
+# Needs two repository secrets (Settings > Secrets and variables > Actions):
+#   HF_TOKEN        read token for the gated dev dataset
+#   GEMINI_API_KEY  free Google AI Studio key
+
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: Comma-separated dev task ids (checks-graded ones)
+        default: wind-diaphragm-shear,seismic-diaphragm-shear
+      model_api:
+        description: model_api for this local run (free AI Studio key)
+        default: gemini/gemini-3.8-flash
+      max_steps:
+        description: Model turns per task before the harness asks for its summary
+        default: "30"
+      run_seconds:
+        description: Wall-clock cap; on expiry Harbor is asked to cancel and results are still written
+        default: "9000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ple-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      TASKS: ${{ inputs.tasks }}
+      MODEL_API: ${{ inputs.model_api }}
+      MAX_STEPS: ${{ inputs.max_steps }}
+      RUN_SECONDS: ${{ inputs.run_seconds }}
+      KIT_COMMIT: 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+      - name: Run the smoke tasks
+        run: bash scripts/smoke_run.sh
+      - name: Upload run output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-smoke-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/out/eval.log
+            ${{ runner.temp }}/out/run/results.json
+            ${{ runner.temp }}/out/run/export.json
+            ${{ runner.temp }}/out/run/artifacts
+            ${{ runner.temp }}/out/run/attempt*/harbor.log
+            ${{ runner.temp }}/out/run/attempt*/jobs/**/result.json
+            ${{ runner.temp }}/out/run/attempt*/jobs/**/agent/*
+            ${{ runner.temp }}/out/run/attempt*/jobs/**/verifier/*
+          if-no-files-found: warn
+          retention-days: 14
