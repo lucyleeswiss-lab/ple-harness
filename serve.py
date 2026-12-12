@@ -100,10 +100,11 @@ client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 # Turn numbers at which the harness says something on its own. They are turn
 # counts, not seconds: a turn is one model call and one round of tools.
 MILESTONES = (
-    (5, "Milestone (turn 5): index the corpus before reading it. `corpus_index` "
-        "mode 'list' shows every document; mode 'clauses' with `doc` reads one. "
-        "Write `notes.md` with each parameter you will use and the document and "
-        "clause that sets it."),
+    (5, "Milestone (turn 5): map the corpus with `corpus_index` (mode 'list'), "
+        "then read the documents that set the numbers you need in full - the index "
+        "is a map, not the text, and a design built from headings alone comes out "
+        "thin. Keep `notes.md`: each parameter, and the document and clause that "
+        "sets it."),
     (8, "Milestone (turn 8): a template file in `templates/` fixes the schema: its "
         "sheet names, column headers and JSON keys are required, not suggestions."),
     (40, "Milestone (turn 40): the analysis is what earns the score, and the "
