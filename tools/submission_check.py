@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import re
 import sys
 import zipfile
@@ -101,15 +102,17 @@ def read_xlsx(data):
 def column_stats(headers, rows, idx):
     vals = [r[idx] if idx < len(r) else None for r in rows]
     blanks = sum(1 for v in vals if v is None or str(v).strip() == "")
-    nums = []
+    nums, odd = [], []
     for v in vals:
-        if isinstance(v, (int, float)):
-            nums.append(float(v))
-        elif _num(v) is not None:
-            nums.append(_num(v))
-    distinct = len({round(n, 9) for n in nums})
+        n = float(v) if isinstance(v, (int, float)) else _num(v)
+        if n is None:
+            continue
+        if not math.isfinite(n) or abs(n) > 1e12:
+            odd.append(n)
+        nums.append(n)
+    distinct = len({round(n, 9) for n in nums if math.isfinite(n)})
     return {"blanks": blanks, "numeric": len(nums), "distinct": distinct, "n": len(vals),
-            "numbers": nums}
+            "numbers": nums, "odd": odd}
 
 
 def _num(v):
@@ -119,7 +122,7 @@ def _num(v):
         return None
 
 
-def sheet_lines(rep, out):
+def sheet_lines(rep, out, cases=None):
     h, rows = rep["headers"], rep["rows"]
     out.append(f"  [{rep['sheet']}] {len(rows)} data row(s), {len(h)} column(s)")
     if h:
@@ -128,15 +131,20 @@ def sheet_lines(rep, out):
         out.append("    ! no data rows")
         return
     # blank cells and constant numeric columns
-    blank_total, consts = 0, []
+    blank_total, consts, odds = 0, [], []
     for i, name in enumerate(h):
         st = column_stats(h, rows, i)
         blank_total += st["blanks"]
+        if st["odd"]:
+            odds.append(f"{name}: {st['odd'][0]:g}")
         if st["numeric"] >= max(SUSPECT_CONST, st["n"] - 1) and st["distinct"] == 1 \
                 and st["n"] >= SUSPECT_CONST:
             consts.append(f"{name} = {st['numbers'][0]:g} in all {st['n']} rows")
     if blank_total:
         out.append(f"    ! {blank_total} blank cell(s) inside the data area")
+    for o in odds[:3]:
+        out.append(f"    ! non-finite or absurd number in {o} - a total built from it is "
+                   "meaningless")
     for c in consts[:4]:
         out.append(f"    ! constant column: {c} (a placeholder, or not derived per row?)")
     # per-case coverage
@@ -152,6 +160,8 @@ def sheet_lines(rep, out):
             out.append(f"    cases in '{name}': {len(uniq)} unique"
                        + (f", rows per case {counts[0]}..{counts[-1]}" if len(counts) > 1
                           else f", {counts[0]} row(s) each"))
+            if cases is not None:
+                cases.setdefault(norm(name), {}).setdefault(rep["sheet"], set()).update(uniq)
             if len(counts) > 1:
                 low = [v for v, c in per.items() if c == counts[0]][:4]
                 out.append(f"    ! uneven coverage; thinnest: {', '.join(low)}")
@@ -192,6 +202,9 @@ def pdf_lines(data, out):
     letter = abs(r.width - 612) <= 3 and abs(r.height - 792) <= 3
     out.append(f"  pages: {pages}, first page {r.width:.0f}x{r.height:.0f} pt"
                + (", letter portrait" if letter else " (not US letter portrait)"))
+    if pages <= 1:
+        out.append("  ! one page: a calculation package the submittal reads as complete has "
+                   "several, each subject on its own")
     empties = [i + 1 for i in range(pages) if len(doc[i].get_text().strip()) < 40]
     if pages and len(empties) == pages:
         out.append("  ! every page is nearly empty")
@@ -328,6 +341,7 @@ def main(argv=None):
 
     files, notes = read_zip(args.zip)
     report = {"zip": args.zip, "files": [], "notes": notes, "totals": []}
+    cases = {}
     out = []
     out.append(f"archive: {len(files)} file(s), "
                f"{sum(len(v) for v in files.values()) / 1024:.0f} KiB")
@@ -340,7 +354,7 @@ def main(argv=None):
         try:
             if low.endswith(".xlsx"):
                 for rep in read_xlsx(data):
-                    sheet_lines(rep, out)
+                    sheet_lines(rep, out, cases)
                     t = xlsx_totals(rep)
                     if t:
                         report["totals"].append(t)
@@ -358,6 +372,22 @@ def main(argv=None):
                 report["files"].append({"name": name, "kind": "other"})
         except Exception as exc:  # noqa: BLE001
             out.append(f"  ! could not inspect: {type(exc).__name__}: {exc}")
+
+    # One schedule usually carries every load case and the others follow it. A
+    # sheet that covers fewer cases than its sibling is missing rows, not shorter.
+    for column, sheets in cases.items():
+        if len(sheets) < 2:
+            continue
+        ref = max(sheets.items(), key=lambda kv: len(kv[1]))
+        thin = [(n, c) for n, c in sheets.items() if len(c) < len(ref[1])]
+        if not thin or len(ref[1]) < 2:
+            continue
+        out.append(f"case coverage in '{column}': "
+                   + ", ".join(f"[{n}] {len(c)}" for n, c in sheets.items()))
+        for n, c in thin[:4]:
+            missing = sorted(ref[1] - c)[:6]
+            out.append(f"! [{n}] covers {len(c)} of the {len(ref[1])} cases [{ref[0]}] has; "
+                       f"missing e.g. {', '.join(missing)}")
 
     for t in report["totals"]:
         line = f"total in [{t['sheet']}] = {t['total']:,.2f}"

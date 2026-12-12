@@ -105,24 +105,28 @@ MILESTONES = (
          "package must contain, as assertions you can run: each file in the "
          "archive, each sheet with its exact column names and minimum row count, "
          "each drawing layer that must carry content, the page count and required "
-         "wording of a PDF. `submission_check --checklist` then grades your own "
-         "work. Also start the register: `corpus_index` mode 'register' writes a "
-         "draft that quotes real clauses."),
-    (20, "Milestone (turn 20): the numbers come before the polish. Put the "
-         "analysis in one computation script whose output feeds the build "
-         "script, so every row of every schedule comes from it."),
+         "wording of a PDF. A template file in `templates/` fixes the schema: its "
+         "sheet names, column headers and JSON keys are required, not suggestions."),
+    (18, "Milestone (turn 18): the numbers come before the polish. Put the whole "
+         "analysis in ONE computation script; the build script reads its output. "
+         "Never type a number into the build script by hand - a schedule written "
+         "that way repeats one value in every row and fails its agreement checks."),
     (28, "Milestone (turn 28): build a COMPLETE `output/submission.zip` now, "
          "rough numbers included, with one build script you can re-run. From here "
          "the archive must always exist and always be the newest you can make "
          "it. Then `submission_check` and fix its first failures."),
+    (34, "Milestone (turn 34): the archive exists. Spend the remaining turns on "
+         "the two things the audit cannot compute for you: every schedule row "
+         "derived from your own model, and the constraint register complete."),
     (45, "Milestone (turn 45): stop exploring documents. Work the audit: rebuild, "
          "check, fix the largest gap, repeat. A column that repeats one value in "
          "every row is a placeholder - derive it per row."),
 )
 DRAFT_TURN = 28        # a complete archive must exist by this turn
 DRAFT_GRACE = 4        # turns of reminders before the harness writes a skeleton
-AUDIT_EVERY = 6        # turns between harness-run audits of the archive
-AUDIT_START = 24       # first audit turn
+REGISTER_TURN = 14     # the harness stages a draft clause register for the model
+AUDIT_EVERY = 8        # turns between harness-run audits of the archive
+AUDIT_START = 26       # first audit turn
 COMPACT_EVERY = 12     # turns between context cuts
 KEEP_FULL = 8          # most recent tool results left intact by a context cut
 SKELETON = os.path.join(HERE, "tools", "skeleton_zip.py")
@@ -146,8 +150,11 @@ Protocol - this task is graded on the file that is on disk when the run ends, so
 keep improving it in place. Missing deliverables score zero; imperfect ones earn partial credit.
 4. After every build, run `submission_check` and fix what it reports before adding anything new.
 5. Every number in a schedule is computed for its own row. A column with the same value in every row is a \
-placeholder, and a reported quantity that does not follow from your own model will not survive review.
-6. When the task asks for a constraint register, file a row for each requirement you satisfied, citing the document \
+placeholder, and a reported quantity that does not follow from your own model will not survive review. Derive the \
+analysis in code that runs, and have the build script read its output.
+6. A file in `templates/` is the schema: its sheet names, column headers and JSON keys are what the package must \
+carry. Fill the template structure exactly before adding anything of your own.
+7. When the task asks for a constraint register, file a row for each requirement you satisfied, citing the document \
 and the clause that imposes it; `corpus_index` mode 'register' drafts rows that quote real clauses and mode 'values' \
 names the clause that states a number you used. A superseded revision or another project's study is a wrong row."""
 
@@ -353,6 +360,25 @@ async def check(session, task, zip_path=None, checklist=None, max_chars=4000):
   return await run_helper(session, "check", args)
 
 
+async def stage_register(session, task):
+  """Drafts a clause register from the corpus and leaves it in the task folder.
+
+  Returns the row count, or 0 when there is nothing to stage. The draft quotes
+  the clauses it cites, so it is safe to file as far as it goes; the model adds
+  the rows for the values its own design used.
+  """
+  await task.resolve()
+  if not task.root:
+    return 0
+  out = f"{task.root}/register_draft.tsv"
+  report = await run_helper(session, "index", [
+      "--register", "--root", task.root, "--out", out, "--max-chars", "600"])
+  m = re.search(r"draft register: (\d+) row", report)
+  rows = int(m.group(1)) if m else 0
+  session.register_rows = rows
+  return rows
+
+
 async def ensure_skeleton(session, task):
   """Writes a skeleton archive from the task's own templates, once.
 
@@ -471,6 +497,19 @@ async def after_turn(session, task, messages, turns):
   for at, text in MILESTONES:
     if turns == at:
       messages.append({"role": "user", "content": text})
+  if turns == REGISTER_TURN:
+    rows = await stage_register(session, task)
+    if rows:
+      messages.append({
+          "role": "user",
+          "content": (f"The harness wrote `register_draft.tsv` in your task folder: {rows} row(s), "
+                      "each quoting a clause that exists in a document of this corpus, in the "
+                      "columns document, clause, requirement, value, units, items. Your build "
+                      "script must write those rows into the register workbook (only the ones "
+                      "that bind this package), then add a row for every parameter your design "
+                      "used: `corpus_index` mode 'values' names the clause that states it. A "
+                      "requirement you satisfied but did not register earns nothing."),
+      })
   if turns and turns % COMPACT_EVERY == 0:
     compact(messages)
   if turns < AUDIT_START:
@@ -496,11 +535,26 @@ async def after_turn(session, task, messages, turns):
     return
   if exists and turns % AUDIT_EVERY == 0:
     report = await check(session, task, max_chars=2200)
+    gaps = [l.strip() for l in report.splitlines() if l.strip().startswith(("!", "FAIL"))]
+    previous = getattr(session, "last_gaps", set())
+    repeated = sum(1 for g in gaps if g in previous)
+    session.last_gaps = set(gaps)
+    lead = ""
+    reg = re.search(r"\[Register\] (\d+) data row", report)
+    staged = getattr(session, "register_rows", 0)
+    if reg is None:
+      lead += ("The archive has no register sheet named 'Register'. "
+               "Every requirement you satisfied counts only when it is registered.\n")
+    elif staged and int(reg.group(1)) < staged:
+      lead += (f"The register has {reg.group(1)} rows; the draft in your folder quotes {staged} "
+               "clauses that bind this package. File them in the workbook.\n")
+    if repeated:
+      lead = (f"{repeated} of these {len(gaps)} gaps are the ones the last audit already named. "
+              "Rebuilding unchanged is not a fix: the gap is in what your build script writes.\n")
     messages.append({
         "role": "user",
         "content": (f"Harness audit of {task.zip} at turn {turns} ({size // 1024} KiB):\n"
-                    f"{report}\n\nFix the first failures by editing your build script and "
-                    "rebuilding; call submission_check yourself for the full report."),
+                    f"{lead}{report}\n\nFix the first failure, rebuild, and check again."),
     })
 
 
