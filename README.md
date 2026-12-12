@@ -24,11 +24,28 @@ itself, and on the turns below it speaks, whether or not the model would have:
 | 56, then every 12 | **harness audit** of the archive, as a message; a gap the last audit already named is called out as unfixed |
 | 60 | work the audit loop: rebuild, check, fix the largest gap |
 
-The cadence is deliberately late and sparse: runs 5-7 measured that an early
-build with frequent audits turns a lite model into a polisher of a thin package
-(0.000, 0.068, 0.029 against run 4's 0.110). Context compaction is off and tool
-results clip at 20,000 characters for the same reason — run 4, the best score so
-far, ran that way.
+The cadence is deliberately late and sparse. Measured on the two checks tasks
+with the free `gemini-3.5-flash-lite` (mean score per run, `HARNESS_PROTOCOL` on):
+
+| run | harness | wind | seismic | mean |
+|---|---|---|---|---|
+| 3 | sample loop, 30 turns | 0.000 | 0.000 | 0.000 |
+| 4 | sample loop, 120 turns | 0.067 | 0.153 | **0.110** |
+| 5 | v1: early build, audits every 6 from 24 | 0.000 | 0.000 | 0.000 |
+| 6 | v1.1: + staged register | 0.000 | 0.136 | 0.068 |
+| 7 | v1.2: analysis first | 0.000 | 0.059 | 0.029 |
+| 8 | v1.3 | 0.000 | 0.059 | 0.029 (daily quota ran out mid-run) |
+
+On `gemini-3.1-flash-lite` the same harness scored 0.041 (run 9) and 0.029
+(run 10). No configuration has beaten run 4, so treat the protocol as an
+unproven intervention: `HARNESS_PROTOCOL=0` restores the sample's behaviour with
+the new tools still in place, which is the A/B to run next.
+
+What every run after 4 exposed is in the audit, not the cadence: schedules built
+in the last turns carried invented catalogue codes (the deck then cannot be
+priced and the objective credit is zero), one-page calculation packages, a
+register of five rows against sixteen satisfied families, and a column that
+repeats one value in every row.
 
 ## Tools
 
@@ -79,6 +96,7 @@ dependencies) but no Docker: the task container is a temporary folder.
 | `RESULT_CHARS` | characters a tool result keeps before its middle is cut (default 8000) |
 | `MAX_OUTPUT_TOKENS` | output cap per model call (default 32000) |
 | `REASONING_EFFORT` | overrides the effort taken from the model name |
+| `HARNESS_PROTOCOL` | `0` turns off the milestones, the register staging, the audits and the skeleton; the tools stay available (default: on) |
 
 ## Smoke run
 

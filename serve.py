@@ -120,6 +120,9 @@ MILESTONES = (
 # it: run 5 spent 102 turns on that and satisfied 4 of 36 families, where a
 # single late build (run 4) satisfied 16. So the first draft comes late enough to
 # be complete, and early enough to be improved.
+# 0: no milestones, no register staging, no audits, no skeleton - the sample's
+# behaviour, with the new tools still available to the model.
+PROTOCOL = os.environ.get("HARNESS_PROTOCOL", "1") != "0"
 DRAFT_TURN = 46        # a complete archive must exist by this turn
 DRAFT_GRACE = 6        # turns of reminders before the harness writes a skeleton
 REGISTER_TURN = 30     # the harness stages a draft clause register for the model
@@ -497,6 +500,8 @@ def compact(messages):
 
 async def after_turn(session, task, messages, turns):
   """The harness's own turns: milestones, audits, the first-draft deadline."""
+  if not PROTOCOL:
+    return
   for at, text in MILESTONES:
     if turns == at:
       messages.append({"role": "user", "content": text})
