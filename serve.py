@@ -355,6 +355,11 @@ async def check(session, task, zip_path=None, checklist=None, max_chars=4000):
   args = ["--zip", target, "--max-chars", str(max_chars)]
   if checklist:
     args += ["--checklist", checklist]
+  if task.root:
+    # a code the corpus never names cannot be priced: the deck cost comes out as
+    # infinity and the objective credit is zero (runs 5, 6 and 9 all lost wind
+    # this way)
+    args += ["--corpus", task.root]
   return await run_helper(session, "check", args)
 
 

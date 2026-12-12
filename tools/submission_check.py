@@ -39,6 +39,7 @@ import argparse
 import io
 import json
 import math
+import os
 import re
 import sys
 import zipfile
@@ -260,6 +261,73 @@ def md_lines(data, out):
     out.append(f"  table lines: {tables}")
 
 
+# ---------------------------------------------------------------- corpus check
+def corpus_text(root, cache="/tmp/ple-harness/corpus.txt"):
+    """Extracted text of the task's project documents, cached per container."""
+    if os.path.exists(cache) and os.path.getsize(cache) > 0:
+        with open(cache, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    parts = []
+    for dirpath, dirnames, names in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in ("library", "output", "templates")
+                       and not d.startswith(".")]
+        for n in names:
+            path = os.path.join(dirpath, n)
+            low = n.lower()
+            if os.path.getsize(path) > 4_000_000:
+                continue
+            try:
+                if low.endswith(".pdf"):
+                    import pymupdf
+                    doc = pymupdf.open(path)
+                    parts.extend(pg.get_text() for pg in doc)
+                    doc.close()
+                elif low.endswith((".xlsx", ".xls")):
+                    for rep in read_xlsx(open(path, "rb").read()):
+                        for row in rep["rows"]:
+                            parts.append(" ".join(str(c) for c in row if c is not None))
+                        parts.append(" ".join(rep["headers"]))
+                elif low.endswith((".md", ".txt", ".csv", ".json", ".dxf")):
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        parts.append(f.read()[:2_000_000])
+            except Exception:  # noqa: BLE001
+                continue
+    text = "\n".join(parts).upper()
+    text = re.sub(r"\s+", " ", text)
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        with open(cache, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError:
+        pass
+    return text
+
+
+def code_check(files, root):
+    """Reports codes a schedule uses that no project document ever names."""
+    corpus = corpus_text(root)
+    missing = []
+    for name in sorted(files):
+        if not name.lower().endswith(".xlsx"):
+            continue
+        try:
+            sheets = read_xlsx(files[name])
+        except Exception:  # noqa: BLE001
+            continue
+        for rep in sheets:
+            for i, h in enumerate(rep["headers"]):
+                hn = norm(h)
+                if not any(k in hn for k in ("code", "section", "member", "panel", "type",
+                                             "assembly")):
+                    continue
+                vals = {str(r[i]).strip() for r in rep["rows"]
+                        if i < len(r) and r[i] is not None and str(r[i]).strip()}
+                absent = [v for v in sorted(vals) if v.upper() not in corpus]
+                if absent:
+                    missing.append(f"[{rep['sheet']}].{h}: {', '.join(absent[:4])}")
+    return missing
+
+
 # ---------------------------------------------------------------- checklist
 def check_against(files, chk):
     """Assertions from the model's own checklist. Returns (pass, fail) lines."""
@@ -335,6 +403,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--zip", required=True)
     ap.add_argument("--checklist")
+    ap.add_argument("--corpus", help="task folder: also check that codes the schedules use "
+                                     "appear somewhere in its documents")
     ap.add_argument("--max-chars", type=int, default=7000)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -388,6 +458,14 @@ def main(argv=None):
             missing = sorted(ref[1] - c)[:6]
             out.append(f"! [{n}] covers {len(c)} of the {len(ref[1])} cases [{ref[0]}] has; "
                        f"missing e.g. {', '.join(missing)}")
+
+    if args.corpus and os.path.isdir(args.corpus):
+        absent = code_check(files, args.corpus)
+        for line in absent[:6]:
+            out.append(f"! code the project documents never name -> invented? {line}")
+        if absent:
+            out.append("! a schedule that uses a code no document lists cannot be priced or "
+                       "checked; use a code from the catalogue table exactly as printed")
 
     for t in report["totals"]:
         line = f"total in [{t['sheet']}] = {t['total']:,.2f}"
