@@ -36,6 +36,9 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
 )
 WRAP_UP_SEC = 240  # ask for the summary this long before the time limit
+# Optional budget of model turns per task before the same wrap-up starts, for
+# smoke runs and cost-controlled experiments (0 or unset: no budget).
+MAX_STEPS = int(os.environ.get("MAX_STEPS") or "0")
 WRAP_UP = {
     "role": "user",
     "content": "Time is almost up. Stop and reply with your summary.",
@@ -293,10 +296,12 @@ async def solve(session):
       {"role": "user", "content": session.instruction},
   ]
   # head: the start of an answer cut off at the output limit
-  nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  nudges, head, waits, turns = 0, "", iter(RETRY_WAITS), 0
   while True:
     left = session.time_left()  # None when the task has no time limit
-    wrap_up = left is not None and left < WRAP_UP_SEC
+    wrap_up = (MAX_STEPS > 0 and turns >= MAX_STEPS) or (
+        left is not None and left < WRAP_UP_SEC
+    )
     if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
       messages.append(dict(WRAP_UP))
     try:  # a call still running when the wrap-up starts is stopped
@@ -318,6 +323,7 @@ async def solve(session):
         continue
       raise
     waits = iter(RETRY_WAITS)
+    turns += 1
     if reply.usage:
       details = getattr(reply.usage, "prompt_tokens_details", None)
       await session.usage(
