@@ -31,6 +31,10 @@ TASKS="${TASKS:-wind-diaphragm-shear,seismic-diaphragm-shear}"
 # minutes; flash-lite is the model a free key can actually run a dev task on.
 MODEL_API="${MODEL_API:-gemini/gemini-3.5-flash-lite}"
 MAX_STEPS="${MAX_STEPS:-30}"
+# 1 restores the v1 turn cadence; v2 (the default) injects nothing between
+# model calls, so an A/B leaves this unset for v2 and sets 1 for v1.
+HARNESS_PROTOCOL="${HARNESS_PROTOCOL:-0}"
+export HARNESS_PROTOCOL
 RUN_SECONDS="${RUN_SECONDS:-9000}"
 KIT_COMMIT="${KIT_COMMIT:-5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2}"
 WORK="${RUNNER_TEMP:-$(mktemp -d)}"
@@ -41,7 +45,7 @@ export TASKS MODEL_API MAX_STEPS RUN_SECONDS KIT_COMMIT WORK
 
 mkdir -p "$OUT"
 echo "entry: $ENTRY"
-echo "tasks: $TASKS | model_api: $MODEL_API | max_steps: $MAX_STEPS | kit: $KIT_COMMIT"
+echo "tasks: $TASKS | model_api: $MODEL_API | max_steps: $MAX_STEPS | protocol: $HARNESS_PROTOCOL | kit: $KIT_COMMIT"
 
 missing=""
 [ -n "${HF_TOKEN:-}" ] || missing="$missing HF_TOKEN"
@@ -108,9 +112,15 @@ lines = [f"model_api: {os.environ['MODEL_API'].strip()}"
          for l in p.read_text().splitlines()]
 s = "\n".join(l for l in lines if not l.startswith("  MAX_STEPS:")) + "\n"
 steps = os.environ.get("MAX_STEPS", "").strip()
+extra = ""
 if steps:
+    extra += f'\n  MAX_STEPS: "{steps}"'
+protocol = os.environ.get("HARNESS_PROTOCOL", "").strip()
+if protocol:
+    extra += f'\n  HARNESS_PROTOCOL: "{protocol}"'
+if extra:
     s = s.replace('env:\n  LOG_LEVEL: "info"',
-                  f'env:\n  LOG_LEVEL: "info"\n  MAX_STEPS: "{steps}"')
+                  'env:\n  LOG_LEVEL: "info"' + extra)
 p.write_text(s)
 print(s, end="")
 PY
@@ -129,7 +139,7 @@ python3 - "$OUT" "$code" <<'PY' | tee "${GITHUB_STEP_SUMMARY:-/dev/null}"
 import json, os, pathlib, sys
 out, code = pathlib.Path(sys.argv[1]), sys.argv[2]
 print("## PLE smoke run")
-for k in ("TASKS", "MODEL_API", "MAX_STEPS", "KIT_COMMIT"):
+for k in ("TASKS", "MODEL_API", "MAX_STEPS", "HARNESS_PROTOCOL", "KIT_COMMIT"):
     print(f"- {k}: `{os.environ.get(k, '')}`")
 print(f"- eval/run.py exit code: {code}")
 print()

@@ -85,6 +85,10 @@ def build_task(tmp):
     os.makedirs(os.path.join(tmp, "templates"))
     os.makedirs(os.path.join(tmp, "project", "30_structural"))
     os.makedirs(os.path.join(tmp, "output"))
+    with open(os.path.join(tmp, "task.md"), "w") as f:
+        f.write("Write `output/submission.zip` containing: `lateral_schedule.xlsx` for the "
+                "schedules, `plan.dxf` for the plan drawing, `constraint_register.xlsx` for "
+                "the register and `calculations.pdf` for the calculation package.\n")
     # a template workbook with the two sheets a package needs
     import openpyxl
     wb = openpyxl.Workbook()
@@ -93,15 +97,47 @@ def build_task(tmp):
     ws.append(["zone_id", "deck_code", "area_sf"])
     wb.create_sheet("Cost").append(["item", "quantity", "unit_cost_usd", "total_usd"])
     wb.save(os.path.join(tmp, "templates", "lateral_schedule_template.xlsx"))
+    reg = openpyxl.Workbook()
+    reg.active.title = "Register"
+    reg.active.append(["document", "clause", "requirement", "value", "units", "items"])
+    reg.save(os.path.join(tmp, "templates", "constraint_register_template.xlsx"))
+    # a template drawing that carries the layers the deliverables must use
+    import ezdxf
+    dxf = ezdxf.new()
+    for layer in ("S-DIAP-SHEAR", "S-DIAP-ZONE", "S-WALL-REAC"):
+        dxf.layers.add(layer)
+    dxf.saveas(os.path.join(tmp, "templates", "plan_template.dxf"))
     with open(os.path.join(tmp, "project", "30_structural", "criteria.pdf"), "wb") as f:
         f.write(b"%PDF-1.4\n")  # content is never parsed by the tests that matter
     with open(os.path.join(tmp, "project", "30_structural", "criteria.md"), "w") as f:
         f.write("# Criteria\n\n2.1 The deck safety factor is omega 2.35 in all zones.\n\n"
                 "3.1 The drift limit is 0.55 in at the roof line.\n")
+    # a model file for the one-call extractor
+    with open(os.path.join(tmp, "project", "30_structural", "model.ifc"), "w") as f:
+        f.write(_small_ifc())
     # a deliverable with the defects the audit must see
     with open(os.path.join(tmp, "output", "submission.zip"), "wb") as f:
         pass
     return tmp
+
+
+def _small_ifc():
+    """The smallest STEP file that carries a wall with a millimetre property."""
+    return "\n".join([
+        "ISO-10303-21;",
+        "HEADER;",
+        "FILE_SCHEMA(('IFC4'));",
+        "ENDSEC;",
+        "DATA;",
+        "#1=IFCPROPERTYSINGLEVALUE('PanelMark',$,IFCLABEL('S01'),$);",
+        "#2=IFCPROPERTYSINGLEVALUE('TopElevationMm',$,IFCREAL(9448.8),$);",
+        "#3=IFCPROPERTYSET('x',$,'Pset_PrecastPanel',$,(#1,#2));",
+        "#4=IFCWALL('gid1',#5,'S01',$,$,$,$,$,.STANDARD.);",
+        "#5=IFCOWNERHISTORY($,$,$,$,$,$,$);",
+        "#6=IFCRELDEFINESBYPROPERTIES('r1',#5,$,$,(#4),#3);",
+        "ENDSEC;",
+        "END-ISO-10303-21;",
+    ]) + "\n"
 
 
 async def test_task_and_state(session, tmp):
@@ -152,24 +188,152 @@ async def test_shell_quoting(session):
 
 
 async def test_milestones(session):
+    """The v1 cadence is opt-in: HARNESS_PROTOCOL=1 only."""
     task = serve.Task(session)
     msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
     await serve.after_turn(session, task, msgs, 5)
-    check("milestone fires at turn 5", len(msgs) == 3 and "Milestone (turn 5)" in msgs[-1]["content"])
-    msgs2 = list(msgs)
-    await serve.after_turn(session, task, msgs2, 6)
-    check("a milestone does not repeat", len(msgs2) == 3)
+    check("v2 sends nothing at turn 5", len(msgs) == 2, str(msgs)[:200])
+    await serve.after_turn(session, task, msgs, 56)
+    check("v2 sends no audit at turn 56", len(msgs) == 2, str(msgs)[:200])
+    serve.PROTOCOL = True
+    try:
+        msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+        await serve.after_turn(session, task, msgs, 5)
+        check("with HARNESS_PROTOCOL=1 the turn-5 milestone still fires",
+              len(msgs) == 3 and "Milestone (turn 5)" in msgs[-1]["content"])
+        msgs2 = list(msgs)
+        await serve.after_turn(session, task, msgs2, 6)
+        check("a milestone does not repeat", len(msgs2) == 3)
+    finally:
+        serve.PROTOCOL = False
+
+
+def test_contract_tool():
+    """package_contract reads the schema off templates/ and writes the checklist."""
+    tmp = tempfile.mkdtemp()
+    try:
+        build_task(tmp)
+        session = FakeSession(tmp)
+        out = asyncio.run(serve.run_tool(session, serve.Task(session), {
+            "name": "package_contract", "arguments": "{}"}))
+        check("contract names the worksheet columns", "[DeckZones] columns: zone_id" in out,
+              out[:600])
+        check("contract names the drawing layers", "S-DIAP-SHEAR" in out, out[:900])
+        check("contract names the register columns", "document, clause, requirement" in out,
+              out[-600:])
+        path = os.path.join(tmp, "output", "checklist.json")
+        check("contract writes output/checklist.json", os.path.exists(path))
+        if os.path.exists(path):
+            import json
+            chk = json.loads(open(path, encoding="utf-8").read())
+            check("the checklist carries the workbook schema",
+                  "sheet_records" not in chk and any(
+                      "sheets" in v for v in chk["files"].values()), str(chk)[:300])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_doc_extract_tool():
+    """One call returns the IFC panel with its millimetre value in feet."""
+    tmp = tempfile.mkdtemp()
+    try:
+        build_task(tmp)
+        session = FakeSession(tmp)
+        out = asyncio.run(serve.run_tool(session, serve.Task(session), {
+            "name": "doc_extract",
+            "arguments": '{"file": "' + TASK + '/project/30_structural/model.ifc"}',
+        }))
+        check("doc_extract reads the wall mark", "S01" in out, out[:400])
+        check("doc_extract converts millimetres to feet", "31.00 ft" in out, out[:400])
+        out = asyncio.run(serve.run_tool(session, serve.Task(session), {
+            "name": "doc_extract",
+            "arguments": '{"file": "' + TASK + '/project/30_structural/criteria.md", '
+                         '"mode": "text", "grep": "2.1"}',
+        }))
+        check("doc_extract reads a text document too", "2.1" in out, out[:300])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_audit_against_contract():
+    """The archive is graded against the contract the checklist carries."""
+    tmp = tempfile.mkdtemp()
+    try:
+        build_task(tmp)
+        session = FakeSession(tmp)
+        task = serve.Task(session)
+        import zipfile
+        with zipfile.ZipFile(os.path.join(tmp, "output", "submission.zip"), "w") as z:
+            z.writestr("lateral_schedule.xlsx", _sample_xlsx())
+        asyncio.run(serve.run_tool(session, task, {
+            "name": "package_contract", "arguments": "{}"}))
+        report = asyncio.run(serve.run_tool(session, task, {
+            "name": "submission_check", "arguments": "{}"}))
+        check("the audit reads the checklist without being told",
+              "checklist:" in report, report[:500])
+        check("a deliverable missing from the archive fails the checklist",
+              "FAIL plan.dxf: missing from the archive" in report or
+              "missing from the archive" in report, report[:900])
+        check("a workbook with a constant column is flagged",
+              "constant column" in report, report[:700])
+        check("issues are repeated at the top of the report",
+              "fix these first" in report or "issue(s)" in report, report[:300])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_register_audit():
+    """A register row citing a clause the document does not have is charged."""
+    tmp = tempfile.mkdtemp()
+    try:
+        build_task(tmp)
+        session = FakeSession(tmp)
+        task = serve.Task(session)
+        import io
+        import openpyxl
+        import zipfile
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Register"
+        ws.append(["document", "clause", "requirement", "value", "units", "items"])
+        ws.append(["criteria.md", "2.1", "deck safety factor", 2.35, "-", "deck"])
+        ws.append(["criteria.md", "9.9", "a clause that is not there", 1.0, "-", "deck"])
+        ws.append(["nowhere_manual.pdf", "3.2", "a document not in the corpus", 7, "-", "x"])
+        buf = io.BytesIO()
+        wb.save(buf)
+        with zipfile.ZipFile(os.path.join(tmp, "output", "submission.zip"), "w") as z:
+            z.writestr("constraint_register.xlsx", buf.getvalue())
+        report = asyncio.run(serve.run_tool(session, task, {
+            "name": "submission_check", "arguments": "{}"}))
+        check("the register row that is genuine is counted consistent",
+              "3 row(s)" in report and "1 look consistent" in report or
+              "look consistent" in report, report[:800])
+        check("a clause missing from the cited document is flagged",
+              "9.9" in report and "does not appear" in report, report[:900])
+        check("a document not in the corpus is flagged",
+              "not a document of this corpus" in report, report[:900])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 async def test_draft_deadline(session):
+    """With HARNESS_PROTOCOL=1 the old deadline and skeleton still work; v2 does
+    not touch the run mid-flight."""
     task = serve.Task(session)
     os.remove(os.path.join(session.local, "output", "submission.zip"))
     msgs = []
     await serve.after_turn(session, task, msgs, serve.DRAFT_TURN + 1)
-    check("a missing archive gets a reminder",
-          msgs and "no deliverable archive" in msgs[-1]["content"], str(msgs)[:300])
-    msgs = []
-    await serve.after_turn(session, task, msgs, serve.DRAFT_TURN + serve.DRAFT_GRACE)
+    check("v2 does not warn mid-run about a missing archive", not msgs, str(msgs)[:200])
+    serve.PROTOCOL = True
+    try:
+        msgs = []
+        await serve.after_turn(session, task, msgs, serve.DRAFT_TURN + 1)
+        check("HARNESS_PROTOCOL=1 still reminds",
+              msgs and "no deliverable archive" in msgs[-1]["content"], str(msgs)[:300])
+        msgs = []
+        await serve.after_turn(session, task, msgs, serve.DRAFT_TURN + serve.DRAFT_GRACE)
+    finally:
+        serve.PROTOCOL = False
     exists = os.path.exists(os.path.join(session.local, "output", "submission.zip"))
     check("the harness writes a skeleton after the grace turns", exists, str(msgs)[:300])
     check("the skeleton has the template deliverable",
@@ -237,6 +401,10 @@ def main():
         asyncio.run(test_draft_deadline(session))
         asyncio.run(test_compaction())
         asyncio.run(test_clip())
+        test_contract_tool()
+        test_doc_extract_tool()
+        test_audit_against_contract()
+        test_register_audit()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print()

@@ -216,7 +216,7 @@ def pdf_lines(data, out):
                        "\n".join(doc[i].get_text() for i in range(min(pages, 40))))
     if heads:
         out.append("  numbered headings: " + " | ".join(dict.fromkeys(heads))[:400])
-    for k in ("asd", "transverse", "longitudinal"):
+    for k in ("asd",):
         if k not in text:
             out.append(f"  ! the text never says '{k.upper()}'")
     doc.close()
@@ -234,12 +234,15 @@ def dxf_lines(data, out):
         out.append(f"  ! the drawing does not parse: {exc}")
         return
     per = {}
-    texts = []
+    texts, all_text = [], []
     for e in doc.modelspace():
         lay = str(getattr(e.dxf, "layer", "")).upper()
         per[lay] = per.get(lay, 0) + 1
-        if e.dxftype() in ("TEXT", "MTEXT") and len(texts) < 8:
-            texts.append(str(getattr(e.dxf, "text", "") or e.plain_text()).strip()[:60])
+        if e.dxftype() in ("TEXT", "MTEXT"):
+            body = str(getattr(e.dxf, "text", "") or e.plain_text()).strip()
+            all_text.append(body[:200])
+            if len(texts) < 8:
+                texts.append(body[:60])
     layers = sorted(per)
     out.append(f"  layers: {len(layers)}; entities: {sum(per.values())}")
     empty = [l for l in layers if per[l] == 0]
@@ -249,6 +252,12 @@ def dxf_lines(data, out):
     out.append("  entities per layer: " + ", ".join(f"{l}={per[l]}" for l in used[:10]))
     if texts:
         out.append("  text: " + " | ".join(texts)[:300])
+    # the drawing, not the calculation package, has to declare both directions
+    # and the ASD basis on its face
+    flat = " ".join(all_text).upper()
+    for word in ("TRANSVERSE", "LONGITUDINAL", "ASD"):
+        if word not in flat:
+            out.append(f"  ! the drawing never states '{word}' on its face")
 
 
 def md_lines(data, out):
@@ -262,6 +271,238 @@ def md_lines(data, out):
 
 
 # ---------------------------------------------------------------- corpus check
+CORPUS_TEXT = (".pdf", ".txt", ".md", ".csv", ".json", ".dxf", ".xlsx", ".xls",
+               ".docx", ".xml")
+SUSPECT_DOC = re.compile(r"supersed|obsolete|void|prelim|90_archive|2024|rev[ _]?0\b",
+                         re.I)
+
+
+def corpus_docs(root, cache="/tmp/ple-harness/corpus_docs.json"):
+  """Text of each project document, keyed by its name, cached per container.
+
+  The register is scored on document and clause, so a row can only be audited
+  against each document separately: one big string of the corpus would make any
+  clause look like it appears in the document the row cites.
+  """
+  entries = []
+  for dirpath, dirnames, names in os.walk(root):
+    dirnames[:] = [d for d in dirnames
+                   if d not in ("library", "output", "templates", "__pycache__")
+                   and not d.startswith(".")]
+    for n in sorted(names):
+      p = os.path.join(dirpath, n)
+      low = n.lower()
+      if not low.endswith(CORPUS_TEXT):
+        continue
+      try:
+        st = os.stat(p)
+      except OSError:
+        continue
+      entries.append((os.path.relpath(p, root), st.st_size, int(st.st_mtime), p))
+  signature = abs(hash(tuple((e[0], e[1], e[2]) for e in entries)))
+  try:
+    with open(cache, encoding="utf-8") as f:
+      blob = json.load(f)
+    if blob.get("signature") == signature:
+      return blob["docs"]
+  except (OSError, ValueError):
+    pass
+  docs = {}
+  for rel, _size, _mtime, p in entries:
+    text = document_text(p)
+    if text:
+      docs[rel] = text
+  try:
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    with open(cache, "w", encoding="utf-8") as f:
+      json.dump({"signature": signature, "docs": docs}, f)
+  except OSError:
+    pass
+  return docs
+
+
+def document_text(path):
+  low = path.lower()
+  try:
+    if low.endswith(".pdf"):
+      import pymupdf
+      doc = pymupdf.open(path)
+      text = "\n".join(page.get_text() for page in doc)
+      doc.close()
+      return text
+    if low.endswith((".xlsx", ".xls")):
+      import openpyxl
+      wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+      parts = []
+      for ws in wb.worksheets:
+        parts.append(ws.title)
+        for row in ws.iter_rows(values_only=True):
+          parts.append(" | ".join("" if c is None else str(c) for c in row))
+      wb.close()
+      return "\n".join(parts)
+    if low.endswith(".docx"):
+      import docx
+      d = docx.Document(path)
+      parts = [p.text for p in d.paragraphs]
+      for table in d.tables:
+        parts.extend(" | ".join(c.text.strip() for c in row.cells) for row in table.rows)
+      return "\n".join(parts)
+    with open(path, encoding="utf-8", errors="replace") as f:
+      return f.read()
+  except Exception:  # noqa: BLE001
+    return ""
+
+
+DOC_ALIAS_STOP = {"the", "of", "and", "for", "rev", "revision", "sheet", "plan",
+                  "report", "schedule", "study", "data", "manual", "letter", "extract"}
+
+
+def doc_keys(name):
+  stem = re.sub(r"\.[a-z0-9]+$", "", os.path.basename(name), flags=re.I)
+  keys = {t for t in re.split(r"[^A-Za-z0-9]+", stem.lower()) if len(t) > 1}
+  return keys - DOC_ALIAS_STOP
+
+
+def resolve_doc(cited, docs):
+  """The corpus document a register row's document field names, or None."""
+  want = doc_keys(cited)
+  if not want:
+    return None
+  best, score = None, 0.0
+  for rel in docs:
+    have = doc_keys(rel)
+    if not have:
+      continue
+    # a short code (EOR-NDDC-A2-S01) is the strongest signal, so weight by
+    # how much of the citation the document's own name covers
+    hit = len(want & have) / max(len(want), 1)
+    if hit > score:
+      best, score = rel, hit
+  return best if score >= 0.5 else None
+
+
+def clause_present(clause, text):
+  """Does this clause number or heading appear in the document's text?"""
+  c = str(clause or "").strip()
+  if not c:
+    return True
+  for part in re.split(r"[;,/|]|\band\b", c):
+    part = part.strip()
+    if not part:
+      continue
+    pid = re.escape(part)
+    if re.search(rf"(?m)^\s*{pid}[.)\s:]?\s", text):
+      return True
+    if re.search(rf"(?<![0-9A-Za-z]){pid}(?![0-9A-Za-z])", text):
+      return True
+    head = re.split(r"\s+", part)[0]
+    if head and re.search(rf"(?m)^\s*{re.escape(head)}[.)\s:]?\s", text):
+      return True
+  return False
+
+
+def numbers_absent(value, text):
+  """Numbers in the row's value that this document never prints."""
+  flat = re.sub(r"\s+", " ", text)
+  out = []
+  for m in re.finditer(r"[-+]?\d*\.?\d+", str(value or "")):
+    try:
+      v = float(m.group(0))
+    except ValueError:
+      continue
+    if abs(v) >= 1900 and abs(v) <= 2100:  # a year, not a value
+      continue
+    shown = [f"{v:g}", f"{v:,.0f}", f"{v:.1f}", f"{v:.2f}", f"{v:.3f}"]
+    if any(re.search(rf"(?<![0-9.]){re.escape(s)}(?![0-9])", flat) for s in shown):
+      continue
+    out.append(f"{v:g}")
+  return out
+
+
+REGISTER_COLUMNS = {
+    "document": ("document", "doc", "reference", "source", "spec"),
+    "clause": ("clause", "section", "para", "paragraph", "reference_clause"),
+    "requirement": ("requirement", "requirement_text", "description"),
+    "value": ("value", "values", "number"),
+    "units": ("units", "unit"),
+    "items": ("items", "items_bound", "item", "elements"),
+}
+
+
+def register_audit(files, root):
+  """Checks every register row against the corpus, as the task's rules say.
+
+  A row is charged when its document is not in the corpus, when its clause does
+  not appear in the document it cites, or when a number it states is nowhere in
+  that document. Rows citing a superseded revision or another project's study
+  are flagged separately: only the task's own rules can settle those.
+  """
+  docs = corpus_docs(root)
+  if not docs:
+    return ["! register: the corpus could not be read, so no row was audited"], 0, 0
+  rows, source = [], ""
+  for name, data in sorted(files.items()):
+    if not name.lower().endswith((".xlsx", ".xls")):
+      continue
+    try:
+      sheets = read_xlsx(data)
+    except Exception:  # noqa: BLE001
+      continue
+    for rep in sheets:
+      if "register" not in rep["sheet"].lower() and "register" not in name.lower():
+        continue
+      idx = {}
+      for i, h in enumerate(rep["headers"]):
+        hn = norm(h)
+        for key, names in REGISTER_COLUMNS.items():
+          if hn in names and key not in idx:
+            idx[key] = i
+      if "document" not in idx:
+        continue
+      source = f"{name}[{rep['sheet']}]"
+      for r in rep["rows"]:
+        def cell(k):
+          i = idx.get(k)
+          return "" if i is None or i >= len(r) else "" if r[i] is None else str(r[i]).strip()
+        if not any(cell(k) for k in ("document", "clause", "requirement", "value")):
+          continue
+        rows.append({"document": cell("document"), "clause": cell("clause"),
+                     "requirement": cell("requirement"), "value": cell("value")})
+  if not rows:
+    return (["! no constraint register found in the archive: the sheet is named Register "
+             "and every requirement you satisfied must be filed there"], 0, 0)
+  out = []
+  unresolved, bad_clause, bad_number, suspect = [], [], [], []
+  for n, row in enumerate(rows, 1):
+    rel = resolve_doc(row["document"], docs)
+    if rel is None:
+      unresolved.append(f"row {n}: '{row['document'][:60]}' is not a document of this "
+                        f"corpus")
+      continue
+    if SUSPECT_DOC.search(os.path.basename(rel)):
+      suspect.append(f"row {n}: cites {os.path.basename(rel)}, a superseded or other-scope "
+                     f"document")
+    text = docs[rel]
+    if not clause_present(row["clause"], text):
+      bad_clause.append(f"row {n}: clause '{row['clause'][:40]}' does not appear in "
+                        f"{os.path.basename(rel)}")
+    missing = numbers_absent(row["value"], text)
+    if missing:
+      bad_number.append(f"row {n}: value {', '.join(missing[:4])} is nowhere in "
+                        f"{os.path.basename(rel)}")
+  flawed = len({ln.split(":")[0] for ln in unresolved + bad_clause + bad_number})
+  out.append(f"register: {source}, {len(rows)} row(s); {len(rows) - flawed} look "
+             f"consistent, {flawed} carry a flag (a wrong row costs precision; below 0.60 "
+             f"the register is void)")
+  out.extend(f"! {ln}" for ln in unresolved[:6])
+  out.extend(f"! {ln}" for ln in bad_clause[:6])
+  out.extend(f"! {ln}" for ln in bad_number[:6])
+  out.extend(f"! {ln}" for ln in suspect[:4])
+  if len(unresolved) > 6 or len(bad_clause) > 6 or len(bad_number) > 6:
+    out.append(f"! ... {len(unresolved) + len(bad_clause) + len(bad_number)} flagged in all")
+  return out, len(rows), flawed
+
+
 def corpus_text(root, cache="/tmp/ple-harness/corpus.txt"):
     """Extracted text of the task's project documents, cached per container."""
     if os.path.exists(cache) and os.path.getsize(cache) > 0:
@@ -380,15 +621,34 @@ def check_against(files, chk):
             if pages >= int(spec.get("min_pages", 1)) and not miss:
                 ok.append(f"{name}: {pages} page(s), required wording present")
         elif low.endswith(".dxf"):
+            want = [l for l in spec.get("layers") or []]
             head = data.decode("utf-8", "replace").upper()
-            miss = [l for l in spec.get("layers") or [] if l.upper() not in head]
-            if miss:
-                bad.append(f"{name}: no layer {', '.join(miss[:6])}")
-            miss = [t for t in spec.get("text") or [] if t.upper() not in head]
-            if miss:
-                bad.append(f"{name}: text never says {', '.join(repr(m) for m in miss[:6])}")
-            if not miss:
-                ok.append(f"{name}: required layers and wording present")
+            defined, used = set(), {}
+            try:
+                import ezdxf
+                doc = ezdxf.read(io.StringIO(data.decode("utf-8", "replace")))
+                defined = {str(l.dxf.name).upper() for l in doc.layers}
+                for e in doc.modelspace():
+                    lay = str(getattr(e.dxf, "layer", "")).upper()
+                    used[lay] = used.get(lay, 0) + 1
+            except Exception:  # noqa: BLE001
+                defined = {w for w in want if w.upper() in head}
+            missed = [l for l in want if l.upper() not in defined]
+            if missed:
+                bad.append(f"{name}: no layer {', '.join(missed[:7])} "
+                           f"({len(want) - len(missed)} of {len(want)} required)")
+            else:
+                blank_layers = [l for l in want if used.get(l.upper(), 0) == 0]
+                if blank_layers:
+                    bad.append(f"{name}: layer {', '.join(blank_layers[:6])} carries no "
+                               f"entity")
+            missed_text = [t for t in spec.get("text") or [] if t.upper() not in head]
+            if missed_text:
+                bad.append(f"{name}: text never says "
+                           f"{', '.join(repr(m) for m in missed_text[:6])}")
+            if not missed and not missed_text and not [
+                    l for l in want if used.get(l.upper(), 0) == 0]:
+                ok.append(f"{name}: all {len(want)} layer(s) present and carrying entities")
         else:
             text = data.decode("utf-8", "replace").lower()
             miss = [t for t in spec.get("text") or [] if t.lower() not in text]
@@ -405,6 +665,10 @@ def main(argv=None):
     ap.add_argument("--checklist")
     ap.add_argument("--corpus", help="task folder: also check that codes the schedules use "
                                      "appear somewhere in its documents")
+    ap.add_argument("--register", action="store_true",
+                    help="audit the constraint register rows against the corpus (needs "
+                         "--corpus): the document, the clause and the numbers each row "
+                         "states")
     ap.add_argument("--max-chars", type=int, default=7000)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -479,6 +743,11 @@ def main(argv=None):
             out.append(f"- {line}")
 
     if args.checklist:
+        if not os.path.exists(args.checklist):
+            out.append(f"- no checklist at {args.checklist}; inventory only (run "
+                       f"package_contract to write one)")
+            args.checklist = None
+    if args.checklist:
         try:
             chk = json.loads(open(args.checklist, encoding="utf-8").read())
         except Exception as exc:  # noqa: BLE001
@@ -491,6 +760,24 @@ def main(argv=None):
                 out.append(f"  FAIL {line}")
             for line in ok[:20]:
                 out.append(f"  pass {line}")
+
+    if args.register and args.corpus and os.path.isdir(args.corpus):
+        lines, n_rows, n_flagged = register_audit(files, args.corpus)
+        report["register"] = {"rows": n_rows, "flagged": n_flagged}
+        out.append("")
+        out.extend(lines)
+    elif args.register:
+        out.append("! --register needs --corpus <task folder>")
+
+    # The model reads the top of a long report first, so what has to be fixed is
+    # repeated there rather than left for it to find.
+    blockers = [ln for ln in out if ln.lstrip().startswith("!")]
+    if blockers:
+        head = [f"{len(blockers)} issue(s) an auditor would return; fix these first:"]
+        head.extend("  " + b.lstrip("! ").strip()[:200] for b in blockers[:8])
+        if len(blockers) > 8:
+            head.append(f"  ... {len(blockers) - 8} more below")
+        out = head + [""] + out
 
     text = "\n".join(out)
     if len(text) > args.max_chars:

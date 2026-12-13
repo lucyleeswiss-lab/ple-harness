@@ -12,26 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A working harness: one model, a protocol, and a loop that keeps a package on disk.
+"""A working harness: one model, a guide, and a loop that keeps a package on disk.
 
-The model gets the task and five tools that act in the task container (bash,
-read a file, write a file, audit the archive, index the document corpus). Each
+The model gets the task and seven tools that act in the task container (bash,
+read a file, write a file, audit the archive, index the document corpus, read a
+deliverable contract off the task, and extract a binary file in one call). Each
 tool call runs there and its result goes back to the model, until the model
 answers without calling a tool.
 
-Three things the loop does that the model is not trusted to remember:
+v2 keeps the loop out of the model's way. Run 4, the best measured run (0.110),
+was the sample loop with nothing injected; every later run that spent turns on a
+milestone, a staged register or an audit did worse, because the model answered
+the harness instead of doing the engineering. So the interventions - the turn
+milestones, the staged register, the audit messages and the first-draft deadline
+- are OFF by default (`HARNESS_PROTOCOL=1` restores the v1 cadence), and what is
+left is on demand:
 
-  * a milestone protocol, injected as a short message when a milestone is due -
-    a checklist by turn 12, a complete `submission.zip` by turn 28;
-  * an audit of that archive every few turns, run by the harness itself, whose
-    report comes back as a message: a package that is missing, stale, thin or
-    placeholder-filled is visible whether the model looks or not;
-  * a skeleton archive written from the task's own templates if the deadline
-    for the first draft passes with nothing on disk, because a run that ends
-    with no file scores zero.
+  * `package_contract` reads the deliverable schema off the statement, the
+    templates and the specification in one call and writes output/checklist.json;
+  * `submission_check` grades the archive against that contract and audits the
+    register against the corpus, whenever the model asks;
+  * `corpus_index` and `doc_extract` answer a whole document in one result.
 
-Nothing in here knows the engineering of any task; it only insists on the shape
-of the hand-over and shows the model what its package actually contains.
+The one thing the harness still does unasked is write a skeleton archive if the
+run is about to end with nothing on disk, because a run that ends with no file
+scores zero and the skeleton costs the model no turn: it is written after the
+last model call, never between two of them.
 """
 
 import asyncio
@@ -115,14 +121,14 @@ MILESTONES = (
          "gap, repeat. A satisfied requirement that is not registered earns "
          "nothing."),
 )
-# The model does its best engineering before it has an archive to polish, and a
-# lite model asked to build early builds a thin package and then keeps polishing
-# it: run 5 spent 102 turns on that and satisfied 4 of 36 families, where a
-# single late build (run 4) satisfied 16. So the first draft comes late enough to
-# be complete, and early enough to be improved.
-# 0: no milestones, no register staging, no audits, no skeleton - the sample's
-# behaviour, with the new tools still available to the model.
-PROTOCOL = os.environ.get("HARNESS_PROTOCOL", "1") != "0"
+# The turn-numbered protocol: a milestone message at a fixed turn, a staged
+# register, an injected audit, a first-draft deadline. It is OFF by default.
+# Measured on the two checks tasks with the free gemini-3.5-flash-lite: run 4,
+# with nothing injected, scored 0.110; runs 5-10, each with some form of the
+# protocol, scored 0.000-0.068. The messages cost model turns the engineering
+# needed more. `HARNESS_PROTOCOL=1` restores the v1 cadence for reference; the
+# tools and the guide prompt are identical either way.
+PROTOCOL = os.environ.get("HARNESS_PROTOCOL", "0") != "0"
 DRAFT_TURN = 46        # a complete archive must exist by this turn
 DRAFT_GRACE = 6        # turns of reminders before the harness writes a skeleton
 REGISTER_TURN = 30     # the harness stages a draft clause register for the model
@@ -134,6 +140,8 @@ SKELETON = os.path.join(HERE, "tools", "skeleton_zip.py")
 HARNESS_SCRIPTS = {
     "check": os.path.join(HERE, "tools", "submission_check.py"),
     "index": os.path.join(HERE, "tools", "corpus_index.py"),
+    "contract": os.path.join(HERE, "tools", "package_contract.py"),
+    "extract": os.path.join(HERE, "tools", "doc_extract.py"),
 }
 TOOLS_DIR = "/tmp/ple-harness"
 
@@ -143,21 +151,29 @@ code, not by hand. Write each deliverable exactly where and in the format the ta
 it. When you are done, reply without calling a tool: a short summary of each deliverable, where it is, and the key \
 results.
 
-Protocol - this task is graded on the file that is on disk when the run ends, so:
-1. Read the task statement first, then index the document corpus rather than reading documents one after another \
-(`corpus_index`). Note every parameter with the document and clause that sets it, in `notes.md`.
-2. Write `output/checklist.json` early: what a complete package contains, as assertions `submission_check` can run.
-3. Build a complete `output/submission.zip` from one analysis script and one build script well before the end, then \
-keep improving it in place. Missing deliverables score zero; imperfect ones earn partial credit.
-4. After every build, run `submission_check` and fix what it reports before adding anything new.
-5. Every number in a schedule is computed for its own row. A column with the same value in every row is a \
-placeholder, and a reported quantity that does not follow from your own model will not survive review. Derive the \
-analysis in code that runs, and have the build script read its output.
-6. A file in `templates/` is the schema: its sheet names, column headers and JSON keys are what the package must \
-carry. Fill the template structure exactly before adding anything of your own.
-7. When the task asks for a constraint register, file a row for each requirement you satisfied, citing the document \
-and the clause that imposes it; `corpus_index` mode 'register' drafts rows that quote real clauses and mode 'values' \
-names the clause that states a number you used. A superseded revision or another project's study is a wrong row."""
+This task is graded on the files on disk when the run ends, so work like this:
+1. `package_contract` once, before anything else: it reads the statement, `templates/` and the submittal \
+specification and returns the contract - every deliverable file, every worksheet and column, every drawing layer, \
+the calculation package's subjects, the register's columns - and writes `output/checklist.json`.
+2. `corpus_index` to map the documents and the numbers they set: mode 'list', then 'clauses' with `doc`, and \
+'values' for the numbers you use. Keep `notes.md`: each parameter with the document and clause that sets it.
+3. `doc_extract` for every binary document instead of writing a parser: `--ifc` gives panels, openings and \
+elevations with the millimetre values already beside the feet, `--pdf` the text (or only the lines matching \
+`--grep`), `--xlsx` every sheet with its rows, `--dxf` layers, polylines and text. One call answers what several \
+attempts would.
+4. Build every deliverable from one re-runnable script that writes `output/submission.zip`. Every number in a \
+schedule is computed for its own row: a column with the same value in every row is a placeholder, and a reported \
+quantity that does not follow from your own model will not survive the re-analysis.
+5. After every build call the `submission_check` tool (it reads `output/checklist.json` and audits the register \
+against the corpus), then fix the first issue it reports before adding anything new. It shows what the archive actually contains - \
+missing files, worksheets, columns or layers, blank cells, constant columns, case coverage, page count, totals that \
+do not add up - and audits each register row's document, clause and numbers against the corpus.
+6. Register every requirement you satisfied: one row each, with the document and clause that imposes it, the value \
+it sets and the items it binds. A satisfied requirement that is not registered earns nothing; a row citing a \
+superseded revision or another building's study is a wrong row, and a register below 0.60 precision is void.
+
+Available Python: numpy, scipy, openpyxl, ezdxf, reportlab, pdfplumber, pymupdf, python-docx, ifcopenshell. pandas \
+is not installed. A missing deliverable scores zero; an imperfect complete package earns partial credit."""
 
 
 def tool(name, description, required=(), **params):
@@ -211,9 +227,11 @@ TOOLS = [
         "Audit the deliverable archive and report what it actually contains: files, worksheets, header columns, "
         "row and case coverage, blank cells, columns that repeat one value, PDF pages and page size, drawing layers "
         "that carry no entity, totals that do not add up. Run it after every build. With `checklist` it also grades "
-        "your own output/checklist.json assertions.",
+        "your own output/checklist.json assertions - missing worksheets, columns, layers and pages - and with "
+        "`register` it audits each constraint-register row's document, clause and numbers against the corpus.",
         zip=("string", "archive to audit; default: the deliverable named in the task"),
-        checklist=("string", "path to a checklist JSON to assert against; optional"),
+        checklist=("string", "path to a checklist JSON; default output/checklist.json when it exists"),
+        register=("boolean", "audit the constraint register rows against the corpus (default true)"),
         max_chars=("integer", "output budget, default 4000"),
     ),
     tool(
@@ -228,6 +246,29 @@ TOOLS = [
         values=("string", "comma-separated numbers, for mode 'values'"),
         root=("string", "task folder; default: the folder holding the deliverable"),
         max_chars=("integer", "output budget, default 5000"),
+    ),
+    tool(
+        "package_contract",
+        "Read the deliverable contract off the task in one call and write output/checklist.json: every deliverable "
+        "file, each workbook's sheet names and column headings (from templates/), the drawing's required layers, "
+        "the register's columns, and the calculation package's sheet size and page count. Run it once, first; then "
+        "`submission_check --checklist` grades the archive against the same contract.",
+        root=("string", "task folder; default: the folder holding the deliverable"),
+        max_chars=("integer", "output budget, default 6000"),
+    ),
+    tool(
+        "doc_extract",
+        "Read one project document in one call. --ifc: entities with their property sets, each opening with the wall "
+        "it voids (millimetre values shown in feet beside them). --pdf: text by page, or only the lines matching "
+        "--grep. --xlsx: every worksheet with its rows. --dxf: layers, entities per layer, polylines with vertices, "
+        "text. --csv and --docx likewise.",
+        required=("file",),
+        file=("string", "path of the document inside the container"),
+        mode=("string", "ifc | pdf | xlsx | dxf | csv | docx; default: from the extension"),
+        grep=("string", "pdf: only lines matching this regular expression"),
+        pages=("string", "pdf: comma-separated page numbers (1-based)"),
+        sheet=("string", "xlsx: only worksheets whose name contains this text"),
+        max_chars=("integer", "output budget, default 7000"),
     ),
 ]
 
@@ -349,7 +390,7 @@ async def run_helper(session, name, args):
   return f"exit code {result['exit_code']}\n{result['output']}"
 
 
-async def check(session, task, zip_path=None, checklist=None, max_chars=4000):
+async def check(session, task, zip_path=None, checklist=None, register=True, max_chars=4000):
   """Audits the archive and returns the report."""
   await task.resolve()
   target = zip_path or task.zip
@@ -358,6 +399,11 @@ async def check(session, task, zip_path=None, checklist=None, max_chars=4000):
   args = ["--zip", target, "--max-chars", str(max_chars)]
   if checklist:
     args += ["--checklist", checklist]
+  elif task.root:
+    # the contract package_contract wrote; submission_check skips it if absent
+    args += ["--checklist", f"{task.root}/output/checklist.json"]
+  if register:
+    args.append("--register")
   if task.root:
     # a code the corpus never names cannot be priced: the deck cost comes out as
     # infinity and the objective credit is zero (runs 5, 6 and 9 all lost wind
@@ -455,6 +501,7 @@ async def run_tool(session, task, fn):
           session, task,
           zip_path=args.get("zip"),
           checklist=args.get("checklist"),
+          register=bool(args["register"]) if "register" in args else True,
           max_chars=int(args.get("max_chars") or 4000),
       ))
     if name == "corpus_index":
@@ -472,6 +519,21 @@ async def run_tool(session, task, fn):
       if args.get("values"):
         argv += ["--values", args["values"]]
       return clip(await run_helper(session, "index", argv))
+    if name == "package_contract":
+      await task.resolve()
+      root = args.get("root") or task.root or session.workdir
+      argv = ["--root", root,
+              "--max-chars", str(int(args.get("max_chars") or 6000))]
+      if task.root:
+        argv += ["--out", f"{task.root}/output/checklist.json"]
+      return clip(await run_helper(session, "contract", argv))
+    if name == "doc_extract":
+      argv = ["--file", args["file"],
+              "--max-chars", str(int(args.get("max_chars") or 7000))]
+      for key in ("mode", "grep", "pages", "sheet"):
+        if args.get(key):
+          argv += [f"--{key}", str(args[key])]
+      return clip(await run_helper(session, "extract", argv))
     return f"error: there is no tool named {name}"
   # ValueError: content with an unpaired surrogate
   except (taskbridge.TaskError, KeyError, ValueError) as exc:
