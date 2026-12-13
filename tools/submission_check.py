@@ -252,12 +252,13 @@ def dxf_lines(data, out):
     out.append("  entities per layer: " + ", ".join(f"{l}={per[l]}" for l in used[:10]))
     if texts:
         out.append("  text: " + " | ".join(texts)[:300])
-    # the drawing, not the calculation package, has to declare both directions
-    # and the ASD basis on its face
+    # Some tasks ask the drawing to declare both directions and the load basis on
+    # its face and some do not (the seismic tasks design to LRFD), so this is
+    # reported as a reading, not as a failure.
     flat = " ".join(all_text).upper()
-    for word in ("TRANSVERSE", "LONGITUDINAL", "ASD"):
-        if word not in flat:
-            out.append(f"  ! the drawing never states '{word}' on its face")
+    absent = [w for w in ("TRANSVERSE", "LONGITUDINAL", "ASD", "LRFD") if w not in flat]
+    if absent:
+        out.append("  the drawing's face does not state: " + ", ".join(absent))
 
 
 def md_lines(data, out):
@@ -286,8 +287,9 @@ def corpus_docs(root, cache="/tmp/ple-harness/corpus_docs.json"):
   """
   entries = []
   for dirpath, dirnames, names in os.walk(root):
+    # the standards library is part of the corpus a register may cite
     dirnames[:] = [d for d in dirnames
-                   if d not in ("library", "output", "templates", "__pycache__")
+                   if d not in ("output", "templates", "__pycache__")
                    and not d.startswith(".")]
     for n in sorted(names):
       p = os.path.join(dirpath, n)
