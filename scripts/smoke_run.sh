@@ -33,7 +33,7 @@ MODEL_API="${MODEL_API:-gemini/gemini-3.5-flash-lite}"
 MAX_STEPS="${MAX_STEPS:-30}"
 # 1 restores the v1 turn cadence; v2 (the default) injects nothing between
 # model calls, so an A/B leaves this unset for v2 and sets 1 for v1.
-HARNESS_PROTOCOL="${HARNESS_PROTOCOL:-0}"
+HARNESS_PROTOCOL="${HARNESS_PROTOCOL:-1}"
 export HARNESS_PROTOCOL
 RUN_SECONDS="${RUN_SECONDS:-9000}"
 KIT_COMMIT="${KIT_COMMIT:-5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2}"
